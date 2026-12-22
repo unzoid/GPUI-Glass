@@ -1,0 +1,17 @@
+[package]
+name = "gallery"
+description = "Shows UiUi's glass and controls in a GPUI window or in a picture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# `--picture <file>`: draws one frame without a window.
+picture = ["gpui/test-support", "gpui_platform/test-support"]
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+uiui.workspace = true

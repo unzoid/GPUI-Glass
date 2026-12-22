@@ -19,6 +19,7 @@ uiui_render = { path = "crates/uiui_render" }
 uiui_shaders = { path = "crates/uiui_shaders" }
 
 [profile.dev]
+incremental = false
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
