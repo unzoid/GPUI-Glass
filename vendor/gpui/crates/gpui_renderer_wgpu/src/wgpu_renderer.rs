@@ -1608,6 +1608,8 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
+                    // Render passes only run in the Direct3D 11 renderer so far.
+                    PrimitiveBatch::RenderPasses(_) => {}
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }

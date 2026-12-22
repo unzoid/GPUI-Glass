@@ -13,8 +13,8 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{
-    borrow::Cow, collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice,
-    time::Duration,
+    any::Any, borrow::Cow, collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc,
+    slice, time::Duration,
 };
 
 #[expect(missing_docs)]
@@ -71,9 +71,9 @@ struct Layer {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether a native view was painted in the layer, which then can't be
-    /// drawn as one: what was painted after the view has to cover it.
-    has_native_view: bool,
+    /// Whether the layer holds a primitive that depends on what was painted
+    /// before it, so the layer can't be drawn by kind.
+    keeps_paint_order: bool,
 }
 
 #[derive(Default)]
@@ -95,6 +95,7 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    pub render_passes: Vec<PaintRenderPass>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
@@ -117,6 +118,7 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.render_passes.clear();
         self.native_views.clear();
         self.animations.clear();
     }
@@ -158,6 +160,7 @@ impl Scene {
             + self.subpixel_sprites.len()
             + self.polychrome_sprites.len()
             + self.surfaces.len()
+            + self.render_passes.len()
             + self.native_views.len()
     }
 
@@ -168,7 +171,7 @@ impl Scene {
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
-            has_native_view: false,
+            keeps_paint_order: false,
         });
     }
 
@@ -188,8 +191,8 @@ impl Scene {
         if layer.primitives.is_empty() {
             return;
         }
-        if layer.has_native_view {
-            self.insert_layer_around_native_views(layer, layer_primitives);
+        if layer.keeps_paint_order {
+            self.insert_layer_in_parts(layer, layer_primitives);
             return;
         }
         let order =
@@ -202,17 +205,18 @@ impl Scene {
         }
     }
 
-    /// Inserts a layer that a native view was painted in.
+    /// Inserts a layer that a native view or a render pass was painted in.
     ///
     /// A layer's primitives share one place in the drawing order, where they
     /// are drawn by kind and not in the order they were painted. A native
-    /// view erases what is drawn before it, so the layer is inserted in parts:
-    /// what was painted before each view, the view, and what was painted after.
-    fn insert_layer_around_native_views(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
+    /// view erases what is drawn before it, and a render pass may read it, so
+    /// the layer is inserted in parts: what was painted before each of them,
+    /// the primitive itself, and what was painted after.
+    fn insert_layer_in_parts(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
             let primitive = &layer_primitives[index];
-            if primitive.kind() == PrimitiveKind::NativeView {
+            if primitive.kind().keeps_paint_order() {
                 self.insert_layer_part(&part);
                 part.clear();
                 self.insert_layer_part(&[primitive]);
@@ -270,7 +274,7 @@ impl Scene {
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.keeps_paint_order |= kind.keeps_paint_order();
             let index = self.layer_primitives.len();
             self.layer_primitives.push(primitive.into_owned());
             match layer.primitives.last_mut() {
@@ -313,6 +317,11 @@ impl Scene {
                 let mut surface = surface.clone();
                 surface.order = order;
                 self.surfaces.push(surface);
+            }
+            Primitive::RenderPass(render_pass) => {
+                let mut render_pass = render_pass.clone();
+                render_pass.order = order;
+                self.render_passes.push(render_pass);
             }
             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
                 order,
@@ -403,6 +412,8 @@ impl Scene {
             (sprite.order, sprite.tile.texture_id.index)
         });
         self.surfaces.sort_by_key(|surface| surface.order);
+        self.render_passes
+            .sort_by_key(|render_pass| render_pass.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
@@ -463,6 +474,8 @@ impl Scene {
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            render_passes_start: 0,
+            render_passes_iter: self.render_passes.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
         }
@@ -538,10 +551,17 @@ enum PrimitiveKind {
     SubpixelSprite,
     PolychromeSprite,
     Surface,
+    RenderPass,
     NativeView,
 }
 
 impl PrimitiveKind {
+    /// Whether a primitive of this kind depends on what was painted before it,
+    /// so that a layer can't draw it by kind.
+    fn keeps_paint_order(self) -> bool {
+        matches!(self, Self::RenderPass | Self::NativeView)
+    }
+
     /// We guarantee that overlapping primitives are drawn in paint order.
     /// But, to improve GPU draw batching, the renderer sorts primitives that
     /// share a draw order by kind, then by atlas texture, and only then in
@@ -558,13 +578,15 @@ impl PrimitiveKind {
             | Self::Path
             | Self::Underline
             | Self::Surface
+            | Self::RenderPass
             | Self::NativeView) => kind,
         }
     }
 }
 
-/// Precomputed summary for a non-nested layer whose body holds only non-empty,
-/// non-native-view primitives, enabling single-pass replay without re-scanning bounds.
+/// Precomputed summary for a non-nested layer whose body holds only non-empty
+/// primitives that may be drawn by kind, enabling single-pass replay without
+/// re-scanning bounds.
 #[derive(Clone, Copy)]
 pub(crate) struct FlatLayerHeader {
     bounds: Bounds<ScaledPixels>,
@@ -624,7 +646,7 @@ impl OpenLayer {
             return;
         }
         let kind = primitive.kind();
-        if kind == PrimitiveKind::NativeView {
+        if kind.keeps_paint_order() {
             self.flat = false;
             return;
         }
@@ -666,6 +688,7 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    RenderPass(PaintRenderPass),
     NativeView(PaintNativeView),
 }
 
@@ -681,6 +704,7 @@ impl Primitive {
             Primitive::SubpixelSprite(_) => PrimitiveKind::SubpixelSprite,
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
+            Primitive::RenderPass(_) => PrimitiveKind::RenderPass,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
         }
     }
@@ -695,6 +719,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            Primitive::RenderPass(render_pass) => &render_pass.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
         }
     }
@@ -709,6 +734,7 @@ impl Primitive {
             | Primitive::Underline(_)
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
+            | Primitive::RenderPass(_)
             | Primitive::NativeView(_) => TransformationMatrix::unit(),
         }
     }
@@ -729,6 +755,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            Primitive::RenderPass(render_pass) => &render_pass.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
         }
     }
@@ -758,6 +785,8 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    render_passes_start: usize,
+    render_passes_iter: Peekable<slice::Iter<'a, PaintRenderPass>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
 }
@@ -795,6 +824,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
+            ),
+            (
+                self.render_passes_iter.peek().map(|pass| pass.order),
+                PrimitiveKind::RenderPass,
             ),
             (
                 self.native_views_iter
@@ -947,6 +980,22 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_start = surfaces_end;
                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
             }
+            PrimitiveKind::RenderPass => {
+                let render_passes_start = self.render_passes_start;
+                let mut render_passes_end = render_passes_start + 1;
+                self.render_passes_iter.next();
+                while self
+                    .render_passes_iter
+                    .next_if(|render_pass| (render_pass.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    render_passes_end += 1;
+                }
+                self.render_passes_start = render_passes_end;
+                Some(PrimitiveBatch::RenderPasses(
+                    render_passes_start..render_passes_end,
+                ))
+            }
             PrimitiveKind::NativeView => {
                 let native_views_start = self.native_views_start;
                 let mut native_views_end = native_views_start + 1;
@@ -995,6 +1044,7 @@ pub enum PrimitiveBatch {
         range: Range<usize>,
     },
     Surfaces(Range<usize>),
+    RenderPasses(Range<usize>),
     NativeViews(Range<usize>),
 }
 
@@ -1028,6 +1078,7 @@ impl PrimitiveBatch {
                 )
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
+            Self::RenderPasses(range) => format!("render passes ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
     }
@@ -1228,6 +1279,49 @@ pub struct PaintSurface {
 impl From<PaintSurface> for Primitive {
     fn from(surface: PaintSurface) -> Self {
         Primitive::Surface(surface)
+    }
+}
+
+/// Drawing that runs inside a window's own frame, with direct access to the GPU.
+///
+/// The renderer calls it between the primitives painted before it and the ones
+/// painted after it, so it can read what is beneath it, as a blur or a glass
+/// effect has to. Paint one with [`crate::Window::paint_render_pass`].
+pub trait RenderPass {
+    /// Draws into the window's frame. `context` is the type the renderer in use
+    /// hands out, such as `gpui_renderer_d3d11::D3D11RenderPassContext`.
+    ///
+    /// The renderer may present a scene again without the window being drawn
+    /// again, so this can run any number of times for one paint.
+    fn draw(&self, context: &mut dyn Any) -> anyhow::Result<()>;
+}
+
+/// Where a [`RenderPass`] runs in the scene.
+#[derive(Clone)]
+pub struct PaintRenderPass {
+    /// The pass's position among the scene's other primitives.
+    pub order: DrawOrder,
+    /// Everything the pass reads or draws, before clipping.
+    pub bounds: Bounds<ScaledPixels>,
+    /// The clip in effect where the pass was painted.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// The drawing.
+    pub pass: Rc<dyn RenderPass>,
+}
+
+impl Debug for PaintRenderPass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaintRenderPass")
+            .field("order", &self.order)
+            .field("bounds", &self.bounds)
+            .field("content_mask", &self.content_mask)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<PaintRenderPass> for Primitive {
+    fn from(render_pass: PaintRenderPass) -> Self {
+        Primitive::RenderPass(render_pass)
     }
 }
 

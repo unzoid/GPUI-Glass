@@ -839,6 +839,8 @@ impl MetalRenderer {
                         return Err(error);
                     }
                 }
+                // Render passes only run in the Direct3D 11 renderer so far.
+                PrimitiveBatch::RenderPasses(_) => {}
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }

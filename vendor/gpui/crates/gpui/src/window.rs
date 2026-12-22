@@ -16,9 +16,9 @@ use crate::{
     FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
     InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
     Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
+    MouseUpEvent, NativeViewId, PaintRenderPass, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
+    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderPass, RenderImage, RenderSvgParams,
     ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
     Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
     SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
@@ -5900,6 +5900,69 @@ impl Window {
             content_mask,
             image_buffer,
         });
+    }
+
+    /// Runs `pass` inside the frame, above everything painted so far and below
+    /// everything painted later.
+    ///
+    /// `bounds` has to cover everything the pass reads as well as what it draws.
+    /// Primitives outside of them may be drawn before or after the pass.
+    ///
+    /// Only the Direct3D 11 renderer runs render passes. The others skip them.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_render_pass(&mut self, bounds: Bounds<Pixels>, pass: Rc<dyn RenderPass>) {
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.rendered_frame.insert_primitive(PaintRenderPass {
+            order: 0,
+            bounds,
+            content_mask,
+            pass,
+        });
+    }
+
+    /// Finds the texels of a glyph for a [`RenderPass`] to draw, rasterizing it
+    /// if the window has not drawn it before. Returns the tile and the offset of
+    /// its top left corner from the glyph's origin on the baseline, in device
+    /// pixels, or `None` for a glyph without any ink.
+    ///
+    /// The tile holds a grayscale mask, or color for a glyph of a color font. It
+    /// is only valid in the frame that is being painted.
+    pub fn glyph_tile(
+        &self,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        subpixel_variant: Point<u8>,
+        scale_factor: f32,
+        is_emoji: bool,
+    ) -> Result<Option<(AtlasTile, Point<DevicePixels>)>> {
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant,
+            scale_factor,
+            is_emoji,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let raster_bounds = self.text_system().raster_bounds(&params)?;
+        if raster_bounds.is_zero() {
+            return Ok(None);
+        }
+        let tile = self
+            .sprite_atlas
+            .get_or_insert_with(params.clone().into(), &mut || {
+                let (size, bytes) = self
+                    .text_system()
+                    .rasterize_glyph_with_bounds(&params, raster_bounds)?;
+                Ok(Some((size, Cow::Owned(bytes))))
+            })?;
+        Ok(tile.map(|tile| (tile, raster_bounds.origin)))
     }
 
     /// Add a node to the layout tree for the current frame. Takes the `Style` of the element for which

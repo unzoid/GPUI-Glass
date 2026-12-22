@@ -10,9 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, MonochromeSprite, PaintRenderPass,
+    PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite,
+    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite, Underline,
+    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -122,6 +123,38 @@ pub struct D3D11Renderer {
     /// Declared last because dropping it flushes the context, which has to happen
     /// after the fields above release their resources.
     devices: Option<DirectXRendererDevices>,
+}
+
+/// What a [`gpui::RenderPass`] draws with in a window rendered by Direct3D 11.
+///
+/// The pass may leave the device context in any state. The renderer sets its own
+/// again afterwards.
+pub struct D3D11RenderPassContext {
+    /// The device the window is drawn with. It changes when a lost device is replaced.
+    pub device: ID3D11Device,
+    /// The immediate context of `device`.
+    pub device_context: ID3D11DeviceContext,
+    /// The frame drawn so far, with premultiplied alpha. It can't be bound as a
+    /// shader resource, so a pass that reads it copies from it.
+    pub render_target: ID3D11Texture2D,
+    /// Draws into `render_target`.
+    pub render_target_view: ID3D11RenderTargetView,
+    /// The size of `render_target`.
+    pub size: Size<DevicePixels>,
+    /// The area the pass was painted with, after clipping.
+    pub bounds: Bounds<ScaledPixels>,
+    /// How GPUI draws its own text.
+    pub font_rendering_params: FontRenderingParams,
+    atlas: Rc<DirectXAtlas>,
+}
+
+impl D3D11RenderPassContext {
+    /// The texture that holds the glyphs or images of `id`, or `None` once all of
+    /// them were removed.
+    pub fn atlas_texture(&self, id: AtlasTextureId) -> Option<ID3D11ShaderResourceView> {
+        let [view] = self.atlas.get_texture_view(id)?;
+        view
+    }
 }
 
 /// Direct3D objects
@@ -383,6 +416,20 @@ impl D3D11Renderer {
                 0.0,
                 0,
             );
+        }
+        self.bind_frame_state();
+        Ok(())
+    }
+
+    /// Binds what every draw of a frame relies on besides its pipeline.
+    fn bind_frame_state(&self) {
+        let resources = self.resources.as_ref().expect("resources missing");
+        let device_context = &self
+            .devices
+            .as_ref()
+            .expect("devices missing")
+            .device_context;
+        unsafe {
             device_context.OMSetRenderTargets(
                 Some(slice::from_ref(&resources.render_target_view)),
                 resources.depth_stencil_view.as_ref(),
@@ -396,7 +443,22 @@ impl D3D11Renderer {
             device_context
                 .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
         }
-        Ok(())
+    }
+
+    fn bind_path_tables(&self) {
+        let device_context = &self
+            .devices
+            .as_ref()
+            .expect("devices missing")
+            .device_context;
+        let buffers = [
+            self.pipelines.path_curves.view.clone(),
+            self.pipelines.path_paints.view.clone(),
+        ];
+        unsafe {
+            device_context.VSSetShaderResources(2, Some(&buffers));
+            device_context.PSSetShaderResources(2, Some(&buffers));
+        }
     }
 
     fn discard_depth_buffer(&self) -> Option<()> {
@@ -510,14 +572,15 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        let mut opaque_segments = opaque_quad_segments(scene).into_iter();
+        if let Some(segment) = opaque_segments.next() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
-                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
+                    HSTRING::from(format!("opaque quads ({})", segment.len())),
                 )
             });
-            self.draw_opaque_quads(scene.quads.len())?;
+            self.draw_opaque_quads(segment)?;
         }
 
         let mut quad_cursor: u32 = 0;
@@ -561,6 +624,10 @@ impl D3D11Renderer {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::RenderPasses(range) => {
+                    self.run_render_passes(&scene.render_passes[range])?;
+                    self.draw_opaque_quads(opaque_segments.next().unwrap_or_default())
+                }
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -685,7 +752,42 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    /// Hands the frame to each pass and takes the device context back afterwards.
+    fn run_render_passes(&self, passes: &[PaintRenderPass]) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        for pass in passes {
+            let mut context = D3D11RenderPassContext {
+                device: devices.device.clone(),
+                device_context: devices.device_context.clone(),
+                render_target: resources
+                    .render_target
+                    .clone()
+                    .context("missing render target")?,
+                render_target_view: resources
+                    .render_target_view
+                    .clone()
+                    .context("missing render target view")?,
+                size: Size {
+                    width: DevicePixels(self.width as i32),
+                    height: DevicePixels(self.height as i32),
+                },
+                bounds: pass.bounds.intersect(&pass.content_mask.bounds),
+                font_rendering_params: self.font_rendering_params,
+                atlas: self.atlas.clone(),
+            };
+            pass.pass
+                .draw(&mut context)
+                .context("a render pass failed")
+                .log_err();
+        }
+        unsafe { devices.device_context.ClearState() };
+        self.bind_frame_state();
+        self.bind_path_tables();
+        Ok(())
+    }
+
+    fn draw_opaque_quads(&self, quads: Range<usize>) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -694,7 +796,7 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quad_count as u32,
+            quads.start as u32..quads.end as u32,
         )
     }
 
@@ -791,18 +893,7 @@ impl D3D11Renderer {
             self.pipelines
                 .path_paints
                 .write(&devices.device, &devices.device_context, &paints)?;
-            let buffers = [
-                self.pipelines.path_curves.view.clone(),
-                self.pipelines.path_paints.view.clone(),
-            ];
-            unsafe {
-                devices
-                    .device_context
-                    .VSSetShaderResources(2, Some(&buffers));
-                devices
-                    .device_context
-                    .PSSetShaderResources(2, Some(&buffers));
-            }
+            self.bind_path_tables();
         }
 
         if !scene.underlines.is_empty() {
@@ -1437,22 +1528,23 @@ impl OpaqueQuadPipeline {
         })
     }
 
-    /// Draws every quad, last first. The vertex shader drops all but opaque
-    /// rectangles.
+    /// Draws the quads in `quads`, last first. The vertex shader drops all but
+    /// opaque rectangles.
     fn draw(
         &self,
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
-        quad_count: u32,
+        quads: Range<u32>,
     ) -> Result<()> {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return Ok(());
         }
-        quad_pipeline.ensure_range(0, quad_count)?;
+        let quad_count = quads.end - quads.start;
+        quad_pipeline.ensure_range(quads.start, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        update_batch_start(device_context, batch_params_buffer, quads.end - 1)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -1474,6 +1566,30 @@ impl Drop for D3D11Renderer {
             report_live_objects(&devices.device).ok();
         }
     }
+}
+
+/// Splits the scene's quads at every render pass, in drawing order.
+///
+/// Opaque quads are drawn ahead of the primitives beneath them. A render pass
+/// may read the frame, so the quads above it have to wait until it has run.
+fn opaque_quad_segments(scene: &Scene) -> Vec<Range<usize>> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    if !scene.render_passes.is_empty() {
+        let mut cursor = 0;
+        for batch in scene.batches() {
+            match batch {
+                PrimitiveBatch::Quads(range) => cursor = range.end,
+                PrimitiveBatch::RenderPasses(_) => {
+                    segments.push(start..cursor);
+                    start = cursor;
+                }
+                _ => {}
+            }
+        }
+    }
+    segments.push(start..scene.quads.len());
+    segments
 }
 
 /// Attaches a window's composition swap chain to the window, if it uses DirectComposition.
