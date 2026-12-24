@@ -750,14 +750,27 @@ impl TextMeasure {
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
             {
-                line_wrapper.truncate_wrapped_line(
+                let truncated = line_wrapper.truncate_wrapped_line(
                     text.clone(),
                     wrap_width,
                     max_lines,
                     &truncation_affix,
                     &runs,
                     truncate_from,
-                )
+                );
+                // Here too the characters may be wider alone than they are together.
+                let fits = truncated.0 != *text
+                    && window
+                        .text_system()
+                        .shape_text(text.clone(), font_size, &runs, Some(wrap_width), None)
+                        .is_ok_and(|lines| {
+                            lines.iter().map(|line| line.row_count()).sum::<usize>() <= max_lines
+                        });
+                if fits {
+                    (text.clone(), Cow::Borrowed(runs.as_slice()))
+                } else {
+                    truncated
+                }
             } else if let Some(unclipped) = window
                 .text_system()
                 .shape_text(text.clone(), font_size, &runs, None, None)
@@ -908,7 +921,11 @@ impl TextLayout {
             .unwrap();
         element_state.placement = Some(TextPlacement {
             bounds,
-            align: window.text_style().text_align,
+            align: match window.text_style().text_align {
+                TextAlign::Left if window.is_right_to_left() => TextAlign::Right,
+                TextAlign::Right if window.is_right_to_left() => TextAlign::Left,
+                align => align,
+            },
         });
     }
 

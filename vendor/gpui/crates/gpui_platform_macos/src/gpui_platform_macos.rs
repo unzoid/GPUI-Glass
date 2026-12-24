@@ -13,7 +13,12 @@ mod pasteboard;
 mod quick_look;
 mod system_notifications;
 
+#[cfg(not(feature = "wgpu"))]
 use gpui_renderer_metal as renderer;
+#[cfg(feature = "wgpu")]
+mod wgpu_renderer;
+#[cfg(feature = "wgpu")]
+use wgpu_renderer as renderer;
 
 /// The CoreText text system, for code that needs one without a [`MacPlatform`], which can only
 /// be created on the main thread.

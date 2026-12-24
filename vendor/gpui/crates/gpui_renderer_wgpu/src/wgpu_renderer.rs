@@ -10,7 +10,9 @@ use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
+use std::any::{Any, TypeId};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
@@ -46,6 +48,10 @@ const SUBPIXEL_WEBGL_SHADERS: &str = concat!(
     include_str!("shaders_webgl.wgsl"),
     include_str!("shaders_subpixel.wgsl"),
 );
+
+/// What a texture has to allow for a [`gpui::RenderPass`] to read it.
+const READABLE: wgpu::TextureUsages =
+    wgpu::TextureUsages::COPY_SRC.union(wgpu::TextureUsages::COPY_DST);
 
 fn least_common_multiple(left: u64, right: u64) -> u64 {
     let mut first = left;
@@ -193,6 +199,59 @@ enum InstanceData {
     },
 }
 
+type PassResources = Rc<RefCell<HashMap<TypeId, Box<dyn Any>>>>;
+
+/// What a [`gpui::RenderPass`] draws with in a window rendered by wgpu.
+pub struct WgpuRenderPassContext {
+    /// The device the window is drawn with. It changes when a lost device is replaced.
+    pub device: Arc<wgpu::Device>,
+    pub queue: Arc<wgpu::Queue>,
+    /// Records the frame. No render pass is open in it. What is written with `queue` is there
+    /// before everything it records, so a buffer can only be written once for every `frame`.
+    pub encoder: wgpu::CommandEncoder,
+    /// The frame drawn so far, with premultiplied alpha. It can be copied from and to.
+    pub render_target: wgpu::Texture,
+    /// Draws into `render_target`.
+    pub render_target_view: wgpu::TextureView,
+    /// The format of `render_target_view`.
+    pub format: wgpu::TextureFormat,
+    /// The size of `render_target`.
+    pub size: Size<DevicePixels>,
+    /// The area the pass was painted with, after clipping.
+    pub bounds: Bounds<ScaledPixels>,
+    /// Another number for each frame that is recorded.
+    pub frame: u64,
+    atlas: Rc<WgpuAtlas>,
+    pass_resources: PassResources,
+}
+
+impl WgpuRenderPassContext {
+    /// Calls `with` with one resource set per pass type and renderer. These resources are released
+    /// before device replacement or shutdown. Do not retain frame targets.
+    pub fn with_resources<T: 'static, R>(
+        &mut self,
+        create: impl FnOnce(&Self) -> Result<T>,
+        with: impl FnOnce(&mut T, &mut Self) -> Result<R>,
+    ) -> Result<R> {
+        let shared = self.pass_resources.clone();
+        let mut resources = shared.try_borrow_mut()?;
+        let key = TypeId::of::<T>();
+        let own = match resources.entry(key) {
+            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(Box::new(create(self)?)),
+        };
+        let own = own
+            .downcast_mut::<T>()
+            .context("the resources have another type")?;
+        with(own, self)
+    }
+
+    /// The texture that holds the glyphs or images of `id`, or `None` once all of them were removed.
+    pub fn atlas_texture(&self, id: AtlasTextureId) -> Option<wgpu::TextureView> {
+        Some(self.atlas.get_texture_info(id)?.view)
+    }
+}
+
 /// GPU resources that must be dropped together during device recovery.
 struct WgpuResources {
     device: Arc<wgpu::Device>,
@@ -204,6 +263,7 @@ struct WgpuResources {
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
+    pass_resources: PassResources,
 }
 
 struct CachedTextureBindGroup {
@@ -225,8 +285,9 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
-    /// Read by the headless renderer to create its render target.
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+    /// Holds the frame while render passes read it, for windows whose own texture can't be copied.
+    between: Option<(wgpu::Texture, wgpu::util::TextureBlitter)>,
+    frame: u64,
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
 }
@@ -417,6 +478,45 @@ impl WgpuRenderer {
         )
     }
 
+    /// Creates a renderer that draws into a `CAMetalLayer`.
+    ///
+    /// # Safety
+    /// `layer` must be a live `CAMetalLayer`. The renderer retains it.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn new_from_layer(
+        gpu_context: GpuContext,
+        layer: *mut std::ffi::c_void,
+        config: WgpuSurfaceConfig,
+    ) -> anyhow::Result<Self> {
+        let existing = gpu_context
+            .borrow()
+            .as_ref()
+            .map(|context| context.instance.clone());
+        let is_first = existing.is_none();
+        let instance = existing.unwrap_or_else(|| WgpuContext::instance(None));
+        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer);
+        // SAFETY: The caller guarantees the layer.
+        let surface = unsafe { instance.create_surface_unsafe(target) }?;
+        let mut shared = gpu_context.borrow_mut();
+        let context = match shared.as_mut() {
+            Some(context) => {
+                context.check_compatible_with_surface(&surface)?;
+                context
+            }
+            None => shared.insert(WgpuContext::new(instance, &surface, &config, None)?),
+        };
+        let atlas = Rc::new(WgpuAtlas::from_context(context));
+        Self::new_internal(
+            Some(Rc::clone(&gpu_context)),
+            context,
+            surface,
+            config,
+            is_first,
+            None,
+            atlas,
+        )
+    }
+
     #[cfg(target_family = "wasm")]
     pub fn new_from_canvas(
         context: &WgpuContext,
@@ -518,7 +618,12 @@ impl WgpuRenderer {
         }
 
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // Render passes read the frame. Where that isn't possible it is drawn elsewhere first.
+            usage: if surface_caps.usages.contains(READABLE) {
+                wgpu::TextureUsages::RENDER_ATTACHMENT | READABLE
+            } else {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+            },
             format: formats.texture,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
@@ -1211,9 +1316,14 @@ impl WgpuRenderer {
             format: Some(SurfaceFormats::of(&self.surface_config).view),
             ..Default::default()
         });
-        if let Err(error) =
-            core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
-        {
+        if let Err(error) = core.render_frame(
+            scene,
+            &frame.texture,
+            &frame_view,
+            size,
+            wgpu::Color::TRANSPARENT,
+            None,
+        ) {
             log::error!("{error:#}");
             return false;
         }
@@ -1339,6 +1449,7 @@ impl WgpuRendererCore {
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
+                pass_resources: PassResources::default(),
             },
             atlas,
             gamma_offset,
@@ -1352,7 +1463,8 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
-            #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+            between: None,
+            frame: 0,
             target_format,
             max_texture_size,
         }
@@ -1367,6 +1479,8 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
+        self.target_format = surface_format;
+        self.between = None;
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
@@ -1384,6 +1498,7 @@ impl WgpuRendererCore {
     fn render_frame(
         &mut self,
         scene: &Scene,
+        target: &wgpu::Texture,
         target_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
@@ -1415,7 +1530,7 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&gamma_params),
         );
 
-        self.record_frame(scene, target_view, size, clear_color, queries)
+        self.record_frame(scene, target, target_view, size, clear_color, queries)
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
@@ -1425,7 +1540,8 @@ impl WgpuRendererCore {
     fn record_frame(
         &mut self,
         scene: &Scene,
-        frame_view: &wgpu::TextureView,
+        target: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
@@ -1462,6 +1578,24 @@ impl WgpuRendererCore {
         );
         self.prepare_texture_bind_groups(scene);
         self.ensure_depth_texture(size);
+        self.frame += 1;
+        let is_between = !scene.render_passes.is_empty() && !target.usage().contains(READABLE);
+        if is_between {
+            self.ensure_between(size);
+        }
+        let between = self
+            .between
+            .as_ref()
+            .filter(|_| is_between)
+            .map(|(texture, _)| {
+                (
+                    texture.clone(),
+                    texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                )
+            });
+        let (frame, frame_view) = between
+            .as_ref()
+            .map_or((target, target_view), |(texture, view)| (texture, view));
         let depth_view = &self
             .depth_texture
             .as_ref()
@@ -1479,7 +1613,16 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
-        {
+        // Opaque quads are drawn ahead of the primitives beneath them. A render pass may read the
+        // frame, so the quads above it have to wait until it has run.
+        let segments = opaque_quad_segments(scene);
+        let mut segments = segments.into_iter();
+        let mut batches = scene.batches();
+        let mut quad_cursor: u32 = 0;
+        let mut path_tile_cursor = 0;
+        let mut load = wgpu::LoadOp::Clear(clear_color);
+        loop {
+            let mut next = None;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
                 timestamp_writes: queries
@@ -1489,11 +1632,12 @@ impl WgpuRendererCore {
                     view: frame_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
                 })],
+                // Nothing that follows lies below what was drawn before, so its depth isn't needed.
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth_view,
                     depth_ops: Some(wgpu::Operations {
@@ -1504,23 +1648,25 @@ impl WgpuRendererCore {
                 }),
                 ..Default::default()
             });
+            load = wgpu::LoadOp::Load;
             if let Some(queries) = queries.as_deref_mut() {
                 queries.pass_began(&mut pass);
             }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
 
+            let segment = segments.next().unwrap_or(0..0);
+            // The shader counts from the last quad to the first.
+            let count = scene.quads.len();
             self.draw_instances(
                 &instance_bindings.quads,
                 &self.resources().pipelines.opaque_quads,
-                instance_range(0..scene.quads.len()),
+                instance_range(count - segment.end..count - segment.start),
                 &mut pass,
             );
 
             let viewport_width = size.width.0 as f32;
             let viewport_height = size.height.0 as f32;
-            let mut quad_cursor: u32 = 0;
-            let mut path_tile_cursor = 0;
-            for batch in scene.batches() {
+            for batch in batches.by_ref() {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
                 let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
@@ -1608,21 +1754,106 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
-                    // Render passes only run in the Direct3D 11 renderer so far.
-                    PrimitiveBatch::RenderPasses(_) => {}
+                    PrimitiveBatch::RenderPasses(range) => {
+                        next = Some(range);
+                        break;
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
             }
-            if let Some(queries) = queries {
+            if let Some(queries) = queries.as_deref_mut() {
                 queries.pass_ending(&mut pass);
             }
+            drop(pass);
+            let Some(range) = next else { break };
+            encoder = self.run_render_passes(
+                &scene.render_passes[range],
+                encoder,
+                frame,
+                frame_view,
+                size,
+            );
+        }
+        if let Some(((_, view), (_, blitter))) = between.as_ref().zip(self.between.as_ref()) {
+            blitter.copy(&self.resources().device, &mut encoder, view, target_view);
         }
 
         self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
         Ok(())
+    }
+
+    /// Hands the frame to each pass and takes the encoder back afterwards.
+    fn run_render_passes(
+        &self,
+        passes: &[gpui::PaintRenderPass],
+        encoder: wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+        size: Size<DevicePixels>,
+    ) -> wgpu::CommandEncoder {
+        let drawings: Vec<&dyn gpui::RenderPass> =
+            passes.iter().map(|pass| pass.pass.as_ref()).collect();
+        let resources = self.resources();
+        let mut context = WgpuRenderPassContext {
+            device: resources.device.clone(),
+            queue: resources.queue.clone(),
+            encoder,
+            render_target: target.clone(),
+            render_target_view: target_view.clone(),
+            format: self.target_format,
+            size,
+            bounds: Bounds::default(),
+            frame: self.frame,
+            atlas: self.atlas.clone(),
+            pass_resources: resources.pass_resources.clone(),
+        };
+        let mut index = 0;
+        while let Some(pass) = passes.get(index) {
+            context.bounds = pass.bounds.intersect(&pass.content_mask.bounds);
+            index += 1;
+            index += pass
+                .pass
+                .draw_with(&drawings[index..], &mut context)
+                .unwrap_or_else(|error| {
+                    log::error!("a render pass failed: {error:#}");
+                    0
+                });
+        }
+        context.encoder
+    }
+
+    fn ensure_between(&mut self, size: Size<DevicePixels>) {
+        let extent = wgpu::Extent3d {
+            width: size.width.0 as u32,
+            height: size.height.0 as u32,
+            depth_or_array_layers: 1,
+        };
+        if self
+            .between
+            .as_ref()
+            .is_some_and(|(texture, _)| texture.size() == extent)
+        {
+            return;
+        }
+        let device = &self.resources.device;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("frame_between"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | READABLE,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let blitter = wgpu::util::TextureBlitter::new(device, self.target_format);
+        self.between = Some((texture, blitter));
     }
 
     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
@@ -2616,7 +2847,7 @@ impl WgpuHeadlessRenderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.core.target_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | READABLE,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
@@ -2648,12 +2879,11 @@ impl WgpuHeadlessRenderer {
     ) -> anyhow::Result<()> {
         self.check_gpu_errors()?;
         self.ensure_render_target(size)?;
-        let view = self
+        let target = self
             .render_target
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?
-            .view
-            .clone();
+            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
+        let (texture, view) = (target.texture.clone(), target.view.clone());
         #[cfg(feature = "bench-support")]
         let recorded_frame = self.gpu_frame_profiler.is_some() && time_on_gpu;
         #[cfg(feature = "bench-support")]
@@ -2670,9 +2900,9 @@ impl WgpuHeadlessRenderer {
             _ = time_on_gpu;
             None
         };
-        let result = self
-            .core
-            .render_frame(scene, &view, size, wgpu::Color::BLACK, queries);
+        let result =
+            self.core
+                .render_frame(scene, &texture, &view, size, wgpu::Color::BLACK, queries);
         #[cfg(feature = "bench-support")]
         if result.is_err() && recorded_frame {
             if let Some(profiler) = &mut self.gpu_frame_profiler {
@@ -2835,6 +3065,26 @@ trait FrameQueries {
 
     /// Called right before each of the frame's render passes ends.
     fn pass_ending(&mut self, pass: &mut wgpu::RenderPass<'_>);
+}
+
+/// Splits the scene's quads at every render pass, in drawing order.
+fn opaque_quad_segments(scene: &Scene) -> Vec<Range<usize>> {
+    let (mut start, mut cursor) = (0, 0);
+    let mut segments = Vec::new();
+    if !scene.render_passes.is_empty() {
+        for batch in scene.batches() {
+            match batch {
+                PrimitiveBatch::Quads(range) => cursor = range.end,
+                PrimitiveBatch::RenderPasses(_) => {
+                    segments.push(start..cursor);
+                    start = cursor;
+                }
+                _ => {}
+            }
+        }
+    }
+    segments.push(start..scene.quads.len());
+    segments
 }
 
 fn instance_range(range: Range<usize>) -> Range<u32> {

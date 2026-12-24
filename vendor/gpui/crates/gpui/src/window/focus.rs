@@ -227,7 +227,8 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus(&handle, cx);
+            self.reveal_focus = true;
         }
     }
 
@@ -238,7 +239,8 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus(&handle, cx);
+            self.reveal_focus = true;
         }
     }
 

@@ -8,7 +8,7 @@ mod directx_renderer;
 mod headless;
 
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND;
 
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
+use directx_renderer::SharedResourcesSlot;
 pub use directx_renderer::{D3D11RenderPassContext, D3D11Renderer};
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use headless::D3D11HeadlessRenderer;
@@ -34,6 +35,7 @@ pub struct FontRenderingParams {
 #[derive(Clone)]
 pub struct D3D11Session {
     devices: DirectXDevices,
+    shared_resources: SharedResourcesSlot,
     disable_direct_composition: bool,
     invalidate_devices: Arc<AtomicBool>,
 }
@@ -43,6 +45,7 @@ impl D3D11Session {
     pub fn new(disable_direct_composition: bool) -> Result<Self> {
         Ok(Self {
             devices: DirectXDevices::new().context("Creating DirectX devices")?,
+            shared_resources: Arc::new(Mutex::new(None)),
             disable_direct_composition,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
         })
@@ -62,6 +65,7 @@ impl D3D11Session {
         D3D11Renderer::new(
             hwnd,
             &self.devices,
+            &self.shared_resources,
             self.disable_direct_composition,
             font_params,
             self.invalidate_devices.clone(),
@@ -71,7 +75,7 @@ impl D3D11Session {
 
     /// Rebuilds one window's resources using the recovered session's devices.
     pub fn recover_renderer(&self, renderer: &mut D3D11Renderer) -> Result<()> {
-        renderer.handle_device_lost(&self.devices)
+        renderer.handle_device_lost(&self.devices, &self.shared_resources)
     }
 
     /// True for snapshots of the same session, including after device replacement.
@@ -100,6 +104,7 @@ impl D3D11Session {
                 DirectXDevices::new()
                     .context("Failed to recreate new DirectX devices after device lost")
             })?;
+            graphics.shared_resources = Arc::new(Mutex::new(None));
             log::info!("DirectX devices successfully recreated.");
 
             on_recovered(&graphics);

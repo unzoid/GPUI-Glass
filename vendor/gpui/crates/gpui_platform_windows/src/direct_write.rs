@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui_util::{ResultExt, collections::FxHashMap, defer, font_data_cache::FontDataCache, maybe};
-use parking_lot::{RwLock, RwLockUpgradableReadGuard};
+use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
 use windows::{
     Win32::{
@@ -53,10 +53,10 @@ impl From<&FontRenderingParams> for gpui_renderer_d3d11::FontRenderingParams {
 }
 
 /// Returns the process-wide snapshot of DirectWrite's default rendering parameters.
-pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
-    static PARAMS: OnceLock<FontRenderingParams> = OnceLock::new();
-    PARAMS.get_or_init(|| unsafe {
-        let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+static FONT_RENDERING_PARAMS: OnceLock<FontRenderingParams> = OnceLock::new();
+
+fn read_system_font_rendering_params(factory: &IDWriteFactory5) -> FontRenderingParams {
+    unsafe {
         let params: IDWriteRenderingParams1 =
             factory.CreateRenderingParams().unwrap().cast().unwrap();
         FontRenderingParams {
@@ -67,6 +67,18 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
             #[cfg(feature = "d3d11")]
             is_bgr: params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
         }
+    }
+}
+
+fn init_system_font_rendering_params(factory: &IDWriteFactory5) -> &'static FontRenderingParams {
+    FONT_RENDERING_PARAMS.get_or_init(|| read_system_font_rendering_params(factory))
+}
+
+pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
+    FONT_RENDERING_PARAMS.get_or_init(|| {
+        let factory: IDWriteFactory5 =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+        read_system_font_rendering_params(&factory)
     })
 }
 
@@ -74,9 +86,55 @@ struct FontInfo {
     font_family_h: HSTRING,
     font_face: IDWriteFontFace3,
     face_info: FontFaceInfo,
+    metrics: FontMetrics,
+    weight: DWRITE_FONT_WEIGHT,
+    style: DWRITE_FONT_STYLE,
     features: IDWriteTypography,
     fallbacks: Option<IDWriteFontFallback>,
     font_collection: IDWriteFontCollection1,
+}
+
+impl FontInfo {
+    fn new(
+        font_family_h: HSTRING,
+        font_face: IDWriteFontFace3,
+        features: IDWriteTypography,
+        fallbacks: Option<IDWriteFontFallback>,
+        font_collection: IDWriteFontCollection1,
+    ) -> Self {
+        let face_info = font_face_info(&font_face);
+        let metrics = font_metrics_for_face(&font_face);
+        let weight = unsafe { font_face.GetWeight() };
+        let style = unsafe { font_face.GetStyle() };
+        Self {
+            font_family_h,
+            font_face,
+            face_info,
+            metrics,
+            weight,
+            style,
+            features,
+            fallbacks,
+            font_collection,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TextFormatKey {
+    font_id: FontId,
+    font_size_bits: u32,
+    tab_interval_bits: Option<u32>,
+    right_to_left: bool,
+}
+
+const MAX_CACHED_TEXT_FORMATS: usize = 128;
+const GLYPH_ANALYSIS_CACHE_LEN: usize = 4;
+
+#[derive(Clone)]
+enum CachedGlyphAnalysis {
+    Monochrome(IDWriteGlyphRunAnalysis),
+    Color(Vec<ColorLayer>),
 }
 
 pub(crate) struct DirectWriteTextSystem {
@@ -112,6 +170,10 @@ struct DirectWriteState {
     font_to_font_id: FxHashMap<Font, FontId>,
     font_info_cache: FxHashMap<usize, FontId>,
     tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
+    text_formats: FxHashMap<TextFormatKey, IDWriteTextFormat1>,
+    glyph_analysis_cache:
+        Mutex<SmallVec<[(RenderGlyphParams, CachedGlyphAnalysis); GLYPH_ANALYSIS_CACHE_LEN]>>,
+    cached_font_names: Mutex<Option<Vec<String>>>,
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
     run_order_scratch: Vec<(f32, usize)>,
@@ -122,6 +184,7 @@ struct DirectWriteState {
 impl DirectWriteTextSystem {
     pub(crate) fn new() -> Result<Self> {
         let factory: IDWriteFactory5 = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        init_system_font_rendering_params(&factory);
         // The `IDWriteInMemoryFontFileLoader` here is supported starting from
         // Windows 10 Creators Update, which consequently requires the entire
         // `DirectWriteTextSystem` to run on `win10 1703`+.
@@ -169,6 +232,9 @@ impl DirectWriteTextSystem {
                 font_to_font_id: FxHashMap::default(),
                 font_info_cache: FxHashMap::default(),
                 tab_intervals: FxHashMap::default(),
+                text_formats: FxHashMap::default(),
+                glyph_analysis_cache: Mutex::new(SmallVec::new()),
+                cached_font_names: Mutex::new(None),
                 layout_line_scratch: Vec::new(),
                 glyph_utf16_starts_scratch: Vec::new(),
                 run_order_scratch: Vec::new(),
@@ -213,13 +279,17 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     }
 
     fn font_data(&self, font_id: FontId) -> Option<FontData> {
-        let face = self.state.read().fonts.get(font_id.0)?.font_face.clone();
-        let key = FontFileKey::for_face(&face)?;
-        // SAFETY: The face remains live throughout the call.
-        let index = unsafe { face.GetIndex() };
-        if let Some(data) = self.state.read().font_files.get(&key) {
-            return Some(FontData { data, index });
-        }
+        let (key, index) = {
+            let state = self.state.read();
+            let face = &state.fonts.get(font_id.0)?.font_face;
+            let key = FontFileKey::for_face(face)?;
+            // SAFETY: The face remains live throughout the call.
+            let index = unsafe { face.GetIndex() };
+            if let Some(data) = state.font_files.get(&key) {
+                return Some(FontData { data, index });
+            }
+            (key, index)
+        };
         let bytes = key.read()?;
         let data = self.state.write().font_files.insert(key, bytes);
         Some(FontData { data, index })
@@ -351,8 +421,8 @@ impl DirectWriteState {
                     len,
                     &base.font_collection,
                     &base.font_family_h,
-                    base.font_face.GetWeight(),
-                    base.font_face.GetStyle(),
+                    base.weight,
+                    base.style,
                     base.font_face.GetStretch(),
                     &mut mapped_length,
                     &mut mapped_font,
@@ -404,14 +474,7 @@ impl DirectWriteState {
         let features = Self::generate_font_features(&components.factory, &FontFeatures::default())
             .log_err()?;
         Some(self.cache_font_info(
-            FontInfo {
-                font_family_h,
-                face_info: font_face_info(&font_face),
-                font_face,
-                features,
-                fallbacks: None,
-                font_collection,
-            },
+            FontInfo::new(font_family_h, font_face, features, None, font_collection),
             key,
         ))
     }
@@ -464,6 +527,7 @@ impl DirectWriteState {
             .is_some();
             if font_collection_updated && let Some(collection) = collection {
                 self.system_font_collection = collection;
+                *self.cached_font_names.get_mut() = None;
             }
             font_id = select_font(self, font);
         };
@@ -506,6 +570,7 @@ impl DirectWriteState {
         let set = unsafe { components.builder.CreateFontSet()? };
         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
         self.custom_font_collection = collection;
+        *self.cached_font_names.get_mut() = None;
 
         Ok(())
     }
@@ -652,14 +717,13 @@ impl DirectWriteState {
                     .log_err()
                     .flatten()
                 });
-                let font_info = FontInfo {
-                    font_family_h: font_family_h.clone(),
-                    face_info: font_face_info(&font_face),
+                let font_info = FontInfo::new(
+                    font_family_h.clone(),
                     font_face,
-                    features: direct_write_features,
+                    direct_write_features,
                     fallbacks,
-                    font_collection: collection.clone(),
-                };
+                    collection.clone(),
+                );
                 Some(font_info)
             });
             if res.is_some() {
@@ -783,30 +847,45 @@ impl DirectWriteState {
             let text_layout = {
                 let first_run = &font_runs[0];
                 let font_info = &self.fonts[first_run.font_id.0];
-                let collection = &font_info.font_collection;
-                let format: IDWriteTextFormat1 = components
-                    .factory
-                    .CreateTextFormat(
-                        &font_info.font_family_h,
-                        collection,
-                        font_info.font_face.GetWeight(),
-                        font_info.font_face.GetStyle(),
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        font_size.as_f32(),
-                        &components.locale,
-                    )?
-                    .cast()?;
-                if let Some(ref fallbacks) = font_info.fallbacks {
-                    format.SetFontFallback(fallbacks)?;
-                }
-                if let Some(tab_interval) = tab_interval {
-                    format.SetIncrementalTabStop(tab_interval.as_f32())?;
-                }
-                // DirectWrite lays every paragraph out left to right unless told otherwise.
-                if right_to_left {
-                    format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
-                    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                }
+                let format_key = TextFormatKey {
+                    font_id: first_run.font_id,
+                    font_size_bits: font_size.as_f32().to_bits(),
+                    tab_interval_bits: tab_interval.map(|t| t.as_f32().to_bits()),
+                    right_to_left,
+                };
+                let format = match self.text_formats.get(&format_key) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let format: IDWriteTextFormat1 = components
+                            .factory
+                            .CreateTextFormat(
+                                &font_info.font_family_h,
+                                &font_info.font_collection,
+                                font_info.weight,
+                                font_info.style,
+                                DWRITE_FONT_STRETCH_NORMAL,
+                                font_size.as_f32(),
+                                &components.locale,
+                            )?
+                            .cast()?;
+                        if let Some(ref fallbacks) = font_info.fallbacks {
+                            format.SetFontFallback(fallbacks)?;
+                        }
+                        if let Some(tab_interval) = tab_interval {
+                            format.SetIncrementalTabStop(tab_interval.as_f32())?;
+                        }
+                        // DirectWrite lays every paragraph out left to right unless told otherwise.
+                        if right_to_left {
+                            format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                        }
+                        if self.text_formats.len() >= MAX_CACHED_TEXT_FORMATS {
+                            self.text_formats.clear();
+                        }
+                        self.text_formats.insert(format_key, format.clone());
+                        format
+                    }
+                };
 
                 // A right-to-left paragraph starts at the layout's right edge, so an infinite
                 // width would put it at infinity. It doesn't wrap, so start with no width and set
@@ -870,8 +949,8 @@ impl DirectWriteState {
                     font_size.as_f32()
                 };
                 text_layout.SetFontSize(font_size, text_range)?;
-                text_layout.SetFontStyle(font_info.font_face.GetStyle(), text_range)?;
-                text_layout.SetFontWeight(font_info.font_face.GetWeight(), text_range)?;
+                text_layout.SetFontStyle(font_info.style, text_range)?;
+                text_layout.SetFontWeight(font_info.weight, text_range)?;
                 text_layout.SetTypography(&font_info.features, text_range)?;
 
                 break_ligatures = !break_ligatures;
@@ -914,32 +993,7 @@ impl DirectWriteState {
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-        unsafe {
-            let font_info = &self.fonts[font_id.0];
-            let mut metrics = std::mem::zeroed();
-            font_info.font_face.GetMetrics(&mut metrics);
-
-            FontMetrics {
-                units_per_em: metrics.Base.designUnitsPerEm as _,
-                ascent: metrics.Base.ascent as _,
-                descent: -(metrics.Base.descent as f32),
-                line_gap: metrics.Base.lineGap as _,
-                underline_position: metrics.Base.underlinePosition as _,
-                underline_thickness: metrics.Base.underlineThickness as _,
-                cap_height: metrics.Base.capHeight as _,
-                x_height: metrics.Base.xHeight as _,
-                bounding_box: Bounds {
-                    origin: Point {
-                        x: metrics.glyphBoxLeft as _,
-                        y: metrics.glyphBoxBottom as _,
-                    },
-                    size: Size {
-                        width: (metrics.glyphBoxRight - metrics.glyphBoxLeft) as _,
-                        height: (metrics.glyphBoxTop - metrics.glyphBoxBottom) as _,
-                    },
-                },
-            }
-        }
+        self.fonts[font_id.0].metrics
     }
 
     fn with_glyph_run<R>(
@@ -1003,7 +1057,7 @@ impl DirectWriteState {
         params: &RenderGlyphParams,
     ) -> Result<IDWriteGlyphRunAnalysis> {
         let (rendering_mode, grid_fit_mode) = self.rendering_mode(params)?;
-        let antialias_mode = if params.subpixel_rendering {
+        let antialias_mode = if params.subpixel_rendering || averages_subpixels(params) {
             DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE
         } else {
             DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE
@@ -1093,31 +1147,50 @@ impl DirectWriteState {
         } else {
             Vec::new()
         };
-        let analyses: SmallVec<[IDWriteGlyphRunAnalysis; 1]> = if color_layers.is_empty() {
-            smallvec::smallvec![self.glyph_analysis(components, params)?]
+        let cached = if color_layers.is_empty() {
+            CachedGlyphAnalysis::Monochrome(self.glyph_analysis(components, params)?)
         } else {
-            color_layers
-                .into_iter()
-                .map(|layer| layer.analysis)
-                .collect()
+            CachedGlyphAnalysis::Color(color_layers)
         };
-        let texture_type = if params.subpixel_rendering {
+        let texture_type = if params.subpixel_rendering || averages_subpixels(params) {
             DWRITE_TEXTURE_CLEARTYPE_3x1
         } else {
             DWRITE_TEXTURE_ALIASED_1x1
         };
 
         let mut union: Option<Bounds<DevicePixels>> = None;
-        for analysis in analyses {
+        let compute_bounds = |analysis: &IDWriteGlyphRunAnalysis,
+                              union: &mut Option<Bounds<DevicePixels>>|
+         -> Result<()> {
             let rect = unsafe { analysis.GetAlphaTextureBounds(texture_type)? };
             let bounds = Bounds::from_corners(
                 point(rect.left.into(), rect.top.into()),
                 point(rect.right.into(), rect.bottom.into()),
             );
             if !bounds.is_empty() {
-                union = Some(union.map_or(bounds, |union| union.union(&bounds)));
+                *union = Some(union.map_or(bounds, |u| u.union(&bounds)));
+            }
+            Ok(())
+        };
+        match &cached {
+            CachedGlyphAnalysis::Monochrome(analysis) => compute_bounds(analysis, &mut union)?,
+            CachedGlyphAnalysis::Color(layers) => {
+                for layer in layers {
+                    compute_bounds(&layer.analysis, &mut union)?;
+                }
             }
         }
+
+        let mut cache = self.glyph_analysis_cache.lock();
+        if let Some(pos) = cache.iter().position(|(p, _)| p == params) {
+            cache[pos].1 = cached;
+        } else {
+            if cache.len() == GLYPH_ANALYSIS_CACHE_LEN {
+                cache.remove(0);
+            }
+            cache.push((params.clone(), cached));
+        }
+
         Ok(union.unwrap_or_default())
     }
 
@@ -1144,18 +1217,36 @@ impl DirectWriteState {
             anyhow::bail!("glyph bounds are empty");
         }
 
+        let cached = {
+            let mut cache = self.glyph_analysis_cache.lock();
+            cache
+                .iter()
+                .position(|(p, _)| p == params)
+                .map(|pos| cache.remove(pos).1)
+        };
+
         let bitmap_data = if params.is_emoji {
-            if let Ok(color) = self.rasterize_color(components, params, glyph_bounds) {
+            let cached_layers = match cached {
+                Some(CachedGlyphAnalysis::Color(layers)) => Some(layers),
+                _ => None,
+            };
+            if let Ok(color) = self.rasterize_color(components, params, glyph_bounds, cached_layers)
+            {
                 color
             } else {
-                let monochrome = self.rasterize_monochrome(components, params, glyph_bounds)?;
+                let monochrome =
+                    self.rasterize_monochrome(components, params, glyph_bounds, None)?;
                 monochrome
                     .into_iter()
                     .flat_map(|pixel| [0, 0, 0, pixel])
                     .collect::<Vec<_>>()
             }
         } else {
-            self.rasterize_monochrome(components, params, glyph_bounds)?
+            let cached_mono = match cached {
+                Some(CachedGlyphAnalysis::Monochrome(analysis)) => Some(analysis),
+                _ => None,
+            };
+            self.rasterize_monochrome(components, params, glyph_bounds, cached_mono)?
         };
 
         Ok((glyph_bounds.size, bitmap_data))
@@ -1166,8 +1257,35 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
+        cached_analysis: Option<IDWriteGlyphRunAnalysis>,
     ) -> Result<Vec<u8>> {
-        let glyph_analysis = self.glyph_analysis(components, params)?;
+        let glyph_analysis = match cached_analysis {
+            Some(analysis) => analysis,
+            None => self.glyph_analysis(components, params)?,
+        };
+        if averages_subpixels(params) {
+            let count = glyph_bounds.size.width.0 as usize * glyph_bounds.size.height.0 as usize;
+            let mut buf = vec![0u8; count * 3];
+            unsafe {
+                glyph_analysis.CreateAlphaTexture(
+                    DWRITE_TEXTURE_CLEARTYPE_3x1,
+                    &RECT {
+                        left: glyph_bounds.origin.x.0,
+                        top: glyph_bounds.origin.y.0,
+                        right: glyph_bounds.size.width.0 + glyph_bounds.origin.x.0,
+                        bottom: glyph_bounds.size.height.0 + glyph_bounds.origin.y.0,
+                    },
+                    &mut buf,
+                )?;
+            }
+            for i in 0..count {
+                let base = i * 3;
+                buf[i] =
+                    ((buf[base] as u16 + buf[base + 1] as u16 + buf[base + 2] as u16) / 3) as u8;
+            }
+            buf.truncate(count);
+            return Ok(buf);
+        }
         if !params.subpixel_rendering {
             let mut bitmap_data =
                 vec![0u8; glyph_bounds.size.width.0 as usize * glyph_bounds.size.height.0 as usize];
@@ -1231,8 +1349,12 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
+        cached_layers: Option<Vec<ColorLayer>>,
     ) -> Result<Vec<u8>> {
-        let layers = self.color_layers(components, params)?;
+        let layers = match cached_layers {
+            Some(layers) => layers,
+            None => self.color_layers(components, params)?,
+        };
         anyhow::ensure!(!layers.is_empty(), "the glyph has no color layers");
         let mut bitmap = ColorGlyphBitmap::new(glyph_bounds.size);
         let rendering_params = system_font_rendering_params();
@@ -1325,6 +1447,10 @@ impl DirectWriteState {
     }
 
     fn all_font_names(&self, components: &DirectWriteComponents) -> Vec<String> {
+        let mut cached = self.cached_font_names.lock();
+        if let Some(names) = cached.as_ref() {
+            return names.clone();
+        }
         let mut result =
             get_font_names_from_collection(&self.system_font_collection, &components.locale);
         result.extend(get_font_names_from_collection(
@@ -1340,10 +1466,12 @@ impl DirectWriteState {
         }
         result.sort_unstable();
         result.dedup();
+        *cached = Some(result.clone());
         result
     }
 }
 
+#[derive(Clone)]
 struct ColorLayer {
     color: Rgba,
     analysis: IDWriteGlyphRunAnalysis,
@@ -1490,6 +1618,12 @@ fn apply_alpha_correction(alpha: f32, brightness: f32, gamma_ratios: [f32; 4]) -
     let correction =
         brightness_adjustment * alpha + (gamma_ratios[2] * brightness + gamma_ratios[3]);
     alpha + alpha * (1.0 - alpha) * correction
+}
+
+/// Whether a grayscale glyph is the mean of its three filtered subpixels, as Skia draws it.
+/// DirectWrite's own grayscale mode does not filter, which leaves stems thin and hard-edged.
+fn averages_subpixels(params: &RenderGlyphParams) -> bool {
+    !params.subpixel_rendering && !params.is_emoji
 }
 
 struct TextRendererWrapper(IDWriteTextRenderer);
@@ -2345,6 +2479,34 @@ const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
 
 fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
     FontFaceInfo::from_tables(|tag| font_table(font_face, tag), COLOR_GLYPH_SUPPORT)
+}
+
+fn font_metrics_for_face(font_face: &IDWriteFontFace3) -> FontMetrics {
+    unsafe {
+        let mut metrics = std::mem::zeroed();
+        font_face.GetMetrics(&mut metrics);
+
+        FontMetrics {
+            units_per_em: metrics.Base.designUnitsPerEm as _,
+            ascent: metrics.Base.ascent as _,
+            descent: -(metrics.Base.descent as f32),
+            line_gap: metrics.Base.lineGap as _,
+            underline_position: metrics.Base.underlinePosition as _,
+            underline_thickness: metrics.Base.underlineThickness as _,
+            cap_height: metrics.Base.capHeight as _,
+            x_height: metrics.Base.xHeight as _,
+            bounding_box: Bounds {
+                origin: Point {
+                    x: metrics.glyphBoxLeft as _,
+                    y: metrics.glyphBoxBottom as _,
+                },
+                size: Size {
+                    width: (metrics.glyphBoxRight - metrics.glyphBoxLeft) as _,
+                    height: (metrics.glyphBoxTop - metrics.glyphBoxBottom) as _,
+                },
+            },
+        }
+    }
 }
 
 /// A copy of the font table with the given tag, if the face has it.

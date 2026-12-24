@@ -1,5 +1,4 @@
 use gpui_util::ResultExt;
-use itertools::Itertools;
 use smallvec::SmallVec;
 use std::rc::Rc;
 use uuid::Uuid;
@@ -155,10 +154,14 @@ impl PlatformDisplay for WindowsDisplay {
     }
 
     fn refresh_interval(&self) -> Option<std::time::Duration> {
-        get_monitor_info(self.handle)
-            .log_err()
-            .and_then(|info| refresh_interval_for_device(&info.szDevice))
+        refresh_interval(self.handle)
     }
+}
+
+pub(crate) fn refresh_interval(monitor: HMONITOR) -> Option<std::time::Duration> {
+    get_monitor_info(monitor)
+        .log_err()
+        .and_then(|info| refresh_interval_for_device(&info.szDevice))
 }
 
 /// The refresh rate of the monitor's current mode. With variable refresh
@@ -229,11 +232,13 @@ pub(crate) fn get_monitor_info(hmonitor: HMONITOR) -> anyhow::Result<MONITORINFO
     }
 }
 
-fn generate_uuid(device_name: &[u16]) -> Uuid {
-    let name = device_name
-        .iter()
-        .flat_map(|&a| a.to_be_bytes())
-        .collect_vec();
+fn generate_uuid(device_name: &[u16; 32]) -> Uuid {
+    let mut name = [0u8; 64];
+    for (i, &unit) in device_name.iter().enumerate() {
+        let bytes = unit.to_be_bytes();
+        name[i * 2] = bytes[0];
+        name[i * 2 + 1] = bytes[1];
+    }
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, &name)
 }
 

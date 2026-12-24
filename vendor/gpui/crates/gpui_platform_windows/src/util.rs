@@ -167,8 +167,7 @@ pub(crate) fn logical_point(x: f32, y: f32, scale_factor: f32) -> Point<Pixels> 
 
 // https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/apply-windows-themes
 #[inline]
-pub(crate) fn system_appearance() -> Result<WindowAppearance> {
-    let ui_settings = UISettings::new()?;
+pub(crate) fn system_appearance_with(ui_settings: &UISettings) -> Result<WindowAppearance> {
     let foreground_color = ui_settings.GetColorValue(UIColorType::Foreground)?;
     // If the foreground is light, then is_color_light will evaluate to true,
     // meaning Dark mode is enabled.
@@ -177,6 +176,13 @@ pub(crate) fn system_appearance() -> Result<WindowAppearance> {
     } else {
         Ok(WindowAppearance::Light)
     }
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn system_appearance() -> Result<WindowAppearance> {
+    let ui_settings = UISettings::new()?;
+    system_appearance_with(&ui_settings)
 }
 
 #[inline(always)]

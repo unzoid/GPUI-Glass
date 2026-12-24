@@ -1802,7 +1802,11 @@ mod tests {
                 let sprites = scene.monochrome_sprites.clone();
                 assert_eq!(sprites.len(), cells.len());
                 window.clear_painted_scene();
-                for (row, chunk) in order.chunks(columns).enumerate() {
+                let mut rows: Vec<_> = order.chunks(columns).collect();
+                if order.first() > order.last() {
+                    rows.reverse();
+                }
+                for (row, chunk) in rows.into_iter().enumerate() {
                     let left = origin.x + (width - px(8.) * chunk.len()) * fraction;
                     let y = origin.y + height * row;
                     for (col, &source) in chunk.iter().enumerate() {

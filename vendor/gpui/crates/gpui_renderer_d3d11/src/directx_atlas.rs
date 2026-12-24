@@ -87,6 +87,17 @@ impl DirectXAtlas {
         Some(texture.view.clone())
     }
 
+    /// Borrows the view backing `id` without cloning its COM interface.
+    pub(crate) fn with_texture_view<R>(
+        &self,
+        id: AtlasTextureId,
+        f: impl FnOnce(&[Option<ID3D11ShaderResourceView>; 1]) -> R,
+    ) -> Option<R> {
+        let state = self.state.borrow();
+        let texture = state.backend.texture(id)?;
+        Some(f(&texture.view))
+    }
+
     pub(crate) fn handle_device_lost(
         &self,
         device: &ID3D11Device,

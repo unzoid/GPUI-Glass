@@ -149,7 +149,12 @@ pub(crate) struct FrameRecordsCheckpoint {
 }
 
 /// Cap on pooled non-root [`FrameRecord`]s retained for buffer capacity reuse across frames.
-const MAX_RECORD_POOL: usize = 2048;
+const MAX_RECORD_POOL: usize = 512;
+
+/// Non-root records whose vector capacities exceed these caps are dropped instead of pooled,
+/// preventing a transient large view from retaining megabytes indefinitely.
+const MAX_POOLED_RECORD_CAP: usize = 64;
+const MAX_POOLED_PAINT_OPS_CAP: usize = 256;
 
 /// All [`FrameRecord`]s alive for a window's persistent [`super::Frame`].
 pub(crate) struct FrameRecords {
@@ -525,7 +530,17 @@ impl FrameRecords {
     }
 
     fn recycle(&mut self, mut record: FrameRecord, is_root: bool) {
-        if !is_root && self.record_pool.len() >= MAX_RECORD_POOL {
+        if !is_root
+            && (self.record_pool.len() >= MAX_RECORD_POOL
+                || record.hitboxes.capacity() > MAX_POOLED_RECORD_CAP
+                || record.mouse_listeners.capacity() > MAX_POOLED_RECORD_CAP
+                || record.paint_operations.capacity() > MAX_POOLED_PAINT_OPS_CAP
+                || record.dispatch_nodes.capacity() > MAX_POOLED_PAINT_OPS_CAP
+                || record.element_states.capacity() > MAX_POOLED_RECORD_CAP
+                || record.layout_scopes.capacity() > MAX_POOLED_RECORD_CAP
+                || record.prepaint_children.capacity() > MAX_POOLED_RECORD_CAP
+                || record.paint_children.capacity() > MAX_POOLED_RECORD_CAP)
+        {
             return;
         }
         record.hitboxes.clear();
@@ -763,6 +778,12 @@ impl FrameRecords {
             .any(|images| images.contains(&key))
     }
 
+    pub(super) fn collect_painted_image_set(&self, out: &mut FxHashSet<ImageTileKey>) {
+        for images in self.painted_images.values() {
+            out.extend(images.iter().copied());
+        }
+    }
+
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) fn push_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
         Self::sparse_entry(&mut self.debug_bounds, self.current).push((selector, bounds));
@@ -949,6 +970,44 @@ impl FrameRecords {
         scene.replay_operations(&record.paint_operations, &mut |scene, child| {
             self.flatten_record(child, scene);
         });
+    }
+
+    pub(crate) fn has_output(&self, id: FrameRecordId) -> bool {
+        self.records.get(id).is_some_and(|record| {
+            !record.paint_operations.is_empty() || !record.paint_children.is_empty()
+        })
+    }
+
+    /// Appends what `id` and the records in it painted to `out`, and keeps its images alive.
+    pub(crate) fn copy_output(&mut self, id: FrameRecordId, out: &mut Vec<PaintOperation>) {
+        let image_count = self.painted_images.get(id).map_or(0, SmallVec::len);
+        for index in 0..image_count {
+            let image = self.painted_images[id][index];
+            self.push_painted_image(image);
+        }
+        let count = self
+            .records
+            .get(id)
+            .map_or(0, |record| record.paint_operations.len());
+        for index in 0..count {
+            out.push(match &self.records[id].paint_operations[index] {
+                PaintOperation::Primitive(primitive) => {
+                    PaintOperation::Primitive(primitive.clone())
+                }
+                PaintOperation::AnimatedSprite(sprite, animation) => {
+                    PaintOperation::AnimatedSprite(*sprite, *animation)
+                }
+                PaintOperation::StartLayer | PaintOperation::FlatLayer(_) => {
+                    PaintOperation::StartLayer
+                }
+                PaintOperation::EndLayer => PaintOperation::EndLayer,
+                PaintOperation::Child(child) => {
+                    let child = *child;
+                    self.copy_output(child, out);
+                    continue;
+                }
+            });
+        }
     }
 
     /// Visits every hitbox under `self.root` from last inserted (topmost) to first.
@@ -1206,14 +1265,18 @@ impl FrameRecords {
                 ordered.push((record_id, native_id, hitbox_ix))
             },
         );
-        let mut seen = FxHashSet::default();
+        let mut seen = SmallVec::<[NativeViewId; 4]>::new();
         for (record_id, native_id, hitbox_ix) in ordered {
             if let Some(hitbox) = self
                 .records
                 .get_mut(record_id)
                 .and_then(|record| record.hitboxes.get_mut(hitbox_ix))
             {
-                hitbox.behavior = if seen.insert(native_id) {
+                let is_first = !seen.contains(&native_id);
+                if is_first {
+                    seen.push(native_id);
+                }
+                hitbox.behavior = if is_first {
                     crate::HitboxBehavior::BlockMouse
                 } else {
                     crate::HitboxBehavior::Normal
@@ -1224,7 +1287,7 @@ impl FrameRecords {
 
     /// Syncs native-view hitbox blocking with the native views that survived scene finishing.
     /// Returns whether any hitbox behavior changed.
-    pub(crate) fn reconcile_native_view_hitboxes(&mut self, kept: &FxHashSet<HitboxId>) -> bool {
+    pub(crate) fn reconcile_native_view_hitboxes(&mut self, kept: &[HitboxId]) -> bool {
         if self.native_view_hitboxes.is_empty() {
             return false;
         }

@@ -367,12 +367,13 @@ impl ParsedSvg {
             requested_size
         };
         let pixmap = rasterize_tree(&self.tree, SvgSize::ExactSize(sample_size), MAX_SIZE)?;
-        let mut bytes = if supersample {
-            downsample_premultiplied(pixmap.data(), pixmap.width() as usize)
+        let bytes = if supersample {
+            downsample_premultiplied_to_bgra(pixmap.data(), pixmap.width() as usize)
         } else {
-            pixmap.take()
+            let mut bytes = pixmap.take();
+            convert_to_bgra(&mut bytes);
+            bytes
         };
-        convert_to_bgra(&mut bytes);
         Ok((requested_size, bytes))
     }
 }
@@ -397,24 +398,18 @@ fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg
     Ok(image)
 }
 
-/// Averages each 2x2 block of premultiplied RGBA pixels into one pixel.
+/// Averages each 2x2 block of premultiplied RGBA pixels into one straight BGRA pixel.
 ///
 /// Averaging premultiplied values weighs each color by its coverage, so transparent pixels
 /// don't darken the edge and two colors separated by a gap don't muddy each other.
-fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
+fn downsample_premultiplied_to_bgra(rgba: &[u8], width: usize) -> Vec<u8> {
     const { assert!(SMOOTH_SVG_SCALE_FACTOR == 2.) }
     let row = width * 4;
-    let mut out = vec![0; rgba.len() / 4];
-    for (rows, out_row) in rgba
-        .chunks_exact(row * 2)
-        .zip(out.chunks_exact_mut(row / 2))
-    {
+    let mut out = Vec::with_capacity(rgba.len() / 4);
+    for rows in rgba.chunks_exact(row * 2) {
         let (top, bottom) = rows.split_at(row);
-        for ((top, bottom), pixel) in top
-            .chunks_exact(8)
-            .zip(bottom.chunks_exact(8))
-            .zip(out_row.chunks_exact_mut(4))
-        {
+        for (top, bottom) in top.chunks_exact(8).zip(bottom.chunks_exact(8)) {
+            let mut pixel = [0u8; 4];
             for channel in 0..4 {
                 let sum = u16::from(top[channel])
                     + u16::from(top[channel + 4])
@@ -422,6 +417,8 @@ fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
                     + u16::from(bottom[channel + 4]);
                 pixel[channel] = ((sum + 2) / 4) as u8;
             }
+            swap_rgba_pa_to_bgra(&mut pixel);
+            out.extend_from_slice(&pixel);
         }
     }
     out

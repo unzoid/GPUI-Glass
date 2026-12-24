@@ -50,7 +50,7 @@ use crate::messages::{
     WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
 };
 use crate::system_notifications::SystemNotificationState;
-use crate::util::{get_window_long, load_cursor, set_window_long, system_appearance};
+use crate::util::{get_window_long, load_cursor, set_window_long, system_appearance_with};
 use crate::vsync::VSyncProvider;
 use crate::vsync_worker::VsyncWorker;
 use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
@@ -111,6 +111,7 @@ struct WindowsPlatformState {
     vsync: RefCell<Option<Arc<VsyncWorker>>>,
     power_mode: Cell<PowerMode>,
     effective_power: RefCell<Option<(power::Registration, Task<()>)>>,
+    ui_settings: RefCell<Option<UISettings>>,
 }
 
 #[derive(Default)]
@@ -138,6 +139,7 @@ impl WindowsPlatformState {
             vsync: RefCell::new(None),
             power_mode: Cell::new(PowerMode::Unknown),
             effective_power: RefCell::new(None),
+            ui_settings: RefCell::new(None),
         })
     }
 }
@@ -425,11 +427,22 @@ impl WindowsPlatform {
             .dedicated()
             .name("VSyncProvider")
             .spawn(move |_| async move {
-                let vsync_provider = VSyncProvider::new();
-                worker.run(
+                let shown = all_windows.clone();
+                let vsync_provider = VSyncProvider::new(move || {
+                    shown
+                        .upgrade()
+                        .map_or_else(SmallVec::new, |windows| windows.displays())
+                });
+                worker.run_parkable(
                     || vsync_provider.wait_for_vsync(),
                     device_monitor,
-                    |at, source| Some(all_windows.upgrade()?.request_frames(&worker, at, source)),
+                    |at, source| {
+                        Some(
+                            all_windows
+                                .upgrade()?
+                                .request_frames_mode(&worker, at, source),
+                        )
+                    },
                 );
             })
             .detach();
@@ -486,19 +499,14 @@ impl Platform for WindowsPlatform {
     }
 
     fn text_scale_factor(&self) -> f32 {
-        let settings = self
-            .text_scale_listener
-            .borrow()
-            .as_ref()
-            .map(|listener| listener.settings.clone());
-        let Some(settings) = settings.or_else(|| UISettings::new().log_err()) else {
+        let Some(settings) = self.inner.ui_settings() else {
             return 1.0;
         };
         settings.TextScaleFactor().log_err().unwrap_or(1.0) as f32
     }
 
     fn on_text_scale_factor_change(&self, mut callback: Box<dyn FnMut()>) {
-        let Some(settings) = UISettings::new().log_err() else {
+        let Some(settings) = self.inner.ui_settings() else {
             return;
         };
         let (sender, mut changes) = mpsc::unbounded();
@@ -988,7 +996,10 @@ impl Platform for WindowsPlatform {
     }
 
     fn should_auto_hide_scrollbars(&self) -> bool {
-        should_auto_hide_scrollbars().log_err().unwrap_or(false)
+        self.inner
+            .ui_settings()
+            .and_then(|settings| should_auto_hide_scrollbars_with(&settings).log_err())
+            .unwrap_or(false)
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
@@ -1125,10 +1136,20 @@ impl Platform for WindowsPlatform {
 }
 
 impl WindowsPlatformInner {
+    fn ui_settings(&self) -> Option<UISettings> {
+        let mut cached = self.state.ui_settings.borrow_mut();
+        if cached.is_none() {
+            *cached = UISettings::new().log_err();
+        }
+        cached.clone()
+    }
+
     pub(crate) fn window_appearance(&self) -> WindowAppearance {
-        self.appearance_override
-            .get()
-            .unwrap_or_else(|| system_appearance().log_err().unwrap_or_default())
+        self.appearance_override.get().unwrap_or_else(|| {
+            self.ui_settings()
+                .and_then(|settings| system_appearance_with(&settings).log_err())
+                .unwrap_or_default()
+        })
     }
 
     fn replace_vsync(&self, next: Option<Arc<VsyncWorker>>) {
@@ -1552,6 +1573,7 @@ impl Drop for WindowsPlatform {
         self.inner.state.callbacks.power_mode_change.take();
         self.inner.state.effective_power.borrow_mut().take();
         self.text_scale_listener.get_mut().take();
+        self.inner.state.ui_settings.borrow_mut().take();
         self.inner.replace_vsync(None);
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
@@ -1692,9 +1714,15 @@ fn keep_winrt_factories_loaded() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 #[inline]
 fn should_auto_hide_scrollbars() -> Result<bool> {
     let ui_settings = UISettings::new()?;
+    should_auto_hide_scrollbars_with(&ui_settings)
+}
+
+#[inline]
+fn should_auto_hide_scrollbars_with(ui_settings: &UISettings) -> Result<bool> {
     Ok(ui_settings.AutoHideScrollBars()?)
 }
 

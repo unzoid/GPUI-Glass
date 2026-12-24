@@ -7,7 +7,21 @@ use anyhow::Result;
 use parking_lot::{Condvar, Mutex, WaitTimeoutResult};
 
 // Keep checking for device loss and missed native notifications while idle.
-const IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+// Poll cloaked (e.g. other virtual desktop) windows without spinning at vblank rate.
+const CLOAKED_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VsyncIdleMode {
+    /// At least one presentable window needs the next vsync tick.
+    Active,
+    /// At least one shown window is cloaked; poll periodically for uncloaking.
+    Cloaked,
+    /// Shown windows are idle; poll infrequently for device loss.
+    Idle,
+    /// No window is shown; park indefinitely until woken by a window message.
+    Park,
+}
 
 #[derive(Default)]
 pub(crate) struct VsyncWorker {
@@ -57,6 +71,13 @@ impl VsyncWorker {
         )
     }
 
+    fn wait_while_parked(&self, seen: u64) {
+        self.changed
+            .wait_while(&mut self.generation.lock(), |generation| {
+                *generation == seen && !self.is_stopped()
+            });
+    }
+
     #[cfg(test)]
     pub(crate) fn woken_by(&self, action: impl FnOnce()) -> bool {
         let seen = self.check_device(|| Ok(())).unwrap();
@@ -64,14 +85,35 @@ impl VsyncWorker {
         !self.wait_while_idle(seen, Duration::ZERO).timed_out() && !self.is_stopped()
     }
 
+    #[cfg(test)]
     pub(crate) fn run(
+        &self,
+        wait_for_vsync: impl FnMut() -> gpui::FrameRequestSource,
+        check_device: impl FnMut() -> Result<()>,
+        mut request_frames: impl FnMut(
+            Option<gpui_scheduler::Instant>,
+            gpui::FrameRequestSource,
+        ) -> Option<bool>,
+    ) {
+        self.run_parkable(wait_for_vsync, check_device, |at, source| {
+            request_frames(at, source).map(|needs_vsync| {
+                if needs_vsync {
+                    VsyncIdleMode::Active
+                } else {
+                    VsyncIdleMode::Idle
+                }
+            })
+        });
+    }
+
+    pub(crate) fn run_parkable(
         &self,
         mut wait_for_vsync: impl FnMut() -> gpui::FrameRequestSource,
         mut check_device: impl FnMut() -> Result<()>,
         mut request_frames: impl FnMut(
             Option<gpui_scheduler::Instant>,
             gpui::FrameRequestSource,
-        ) -> Option<bool>,
+        ) -> Option<VsyncIdleMode>,
     ) {
         let mut active = false;
         while !self.is_stopped() {
@@ -84,12 +126,21 @@ impl VsyncWorker {
             let Some(generation) = self.check_device(&mut check_device) else {
                 break;
             };
-            let Some(needs_vsync) = request_frames(at, source) else {
+            let Some(mode) = request_frames(at, source) else {
                 break;
             };
-            active = needs_vsync;
-            if !active {
-                self.wait_while_idle(generation, IDLE_CHECK_INTERVAL);
+            active = mode == VsyncIdleMode::Active;
+            match mode {
+                VsyncIdleMode::Active => {}
+                VsyncIdleMode::Cloaked => {
+                    self.wait_while_idle(generation, CLOAKED_CHECK_INTERVAL);
+                }
+                VsyncIdleMode::Idle => {
+                    self.wait_while_idle(generation, IDLE_CHECK_INTERVAL);
+                }
+                VsyncIdleMode::Park => {
+                    self.wait_while_parked(generation);
+                }
             }
         }
     }

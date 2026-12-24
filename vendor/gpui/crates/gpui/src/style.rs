@@ -172,6 +172,9 @@ pub struct Style {
     /// What layout strategy should be used?
     pub display: Display,
 
+    /// Whether left and right are meant as they are, also where windows are laid out from right to left.
+    pub physical: bool,
+
     /// Should the element be painted on screen?
     pub visibility: Visibility,
 
@@ -681,6 +684,7 @@ impl Default for Style {
     fn default() -> Self {
         Style {
             display: Display::Block,
+            physical: false,
             visibility: Visibility::Visible,
             overflow: Point {
                 x: Overflow::Visible,

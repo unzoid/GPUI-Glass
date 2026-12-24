@@ -150,6 +150,8 @@ pub(crate) struct TaffyLayoutEngine {
     absolute_layouts: FxHashMap<LayoutId, AbsoluteLayout>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+    /// Whether nodes are requested to be laid out from right to left.
+    pub(crate) right_to_left: bool,
 }
 
 /// Where a node ended up in window coordinates, computed from its ancestors' layouts.
@@ -227,6 +229,7 @@ impl TaffyLayoutEngine {
             absolute_layouts: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
+            right_to_left: crate::is_right_to_left(),
         }
     }
 
@@ -351,6 +354,7 @@ impl TaffyLayoutEngine {
     ) -> NodeId {
         // This is safe because LayoutId is repr(transparent) to taffy::tree::NodeId.
         let children = LayoutId::to_taffy_slice(children);
+        let right_to_left = self.right_to_left;
         let taffy = &mut self.taffy;
         let cache = &mut self.cache;
 
@@ -370,8 +374,12 @@ impl TaffyLayoutEngine {
                 node.frame, frame,
                 "layout node requested twice in one frame"
             );
-            if node.stretched || !node.style.matches(style, rem_size, scale_factor) {
-                node.style = LayoutStyle::new(style, rem_size, scale_factor);
+            if node.stretched
+                || !node
+                    .style
+                    .matches(style, rem_size, scale_factor, right_to_left)
+            {
+                node.style = LayoutStyle::new(style, rem_size, scale_factor, right_to_left);
                 node.stretched = false;
                 let taffy_style = node.style.to_taffy();
                 if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
@@ -383,7 +391,7 @@ impl TaffyLayoutEngine {
             }
             id
         } else {
-            let style = LayoutStyle::new(style, rem_size, scale_factor);
+            let style = LayoutStyle::new(style, rem_size, scale_factor, right_to_left);
             let taffy_style = style.to_taffy();
             let id = if let Some(id) = cache.free_nodes.pop() {
                 taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
@@ -893,21 +901,35 @@ macro_rules! layout_style {
         struct LayoutStyle {
             rem_size: Pixels,
             scale_factor: f32,
+            right_to_left: bool,
             $($field: $field_type,)*
         }
 
         impl LayoutStyle {
-            fn new(style: &Style, rem_size: Pixels, scale_factor: f32) -> Self {
+            fn new(
+                style: &Style,
+                rem_size: Pixels,
+                scale_factor: f32,
+                right_to_left: bool,
+            ) -> Self {
                 Self {
                     rem_size,
                     scale_factor,
+                    right_to_left,
                     $($field: Clone::clone(&style.$field),)*
                 }
             }
 
-            fn matches(&self, style: &Style, rem_size: Pixels, scale_factor: f32) -> bool {
+            fn matches(
+                &self,
+                style: &Style,
+                rem_size: Pixels,
+                scale_factor: f32,
+                right_to_left: bool,
+            ) -> bool {
                 self.rem_size == rem_size
                     && self.scale_factor == scale_factor
+                    && self.right_to_left == right_to_left
                     $(&& self.$field == style.$field)*
             }
         }
@@ -916,6 +938,7 @@ macro_rules! layout_style {
 
 layout_style! {
     display: crate::Display,
+    physical: bool,
     overflow: Point<crate::Overflow>,
     scrollbar_width: AbsoluteLength,
     position: crate::Position,
@@ -989,19 +1012,41 @@ impl LayoutStyle {
             .unwrap_or_default()
         }
 
+        let mirror = |mut edges: TaffyRect<taffy::style::LengthPercentage>| {
+            if self.right_to_left && !self.physical {
+                std::mem::swap(&mut edges.left, &mut edges.right);
+            }
+            edges
+        };
+        let mirror_auto = |mut edges: TaffyRect<taffy::style::LengthPercentageAuto>| {
+            if self.right_to_left && !self.physical {
+                std::mem::swap(&mut edges.left, &mut edges.right);
+            }
+            edges
+        };
+
         taffy::style::Style {
+            direction: if self.right_to_left {
+                taffy::style::Direction::Rtl
+            } else {
+                taffy::style::Direction::Ltr
+            },
             display: self.display.into(),
             overflow: self.overflow.into(),
             scrollbar_width: self.scrollbar_width.to_taffy(rem_size, scale_factor),
             position: self.position.into(),
-            inset: self.inset.to_taffy(rem_size, scale_factor),
+            inset: mirror_auto(self.inset.to_taffy(rem_size, scale_factor)),
             size: self.size.to_taffy(rem_size, scale_factor),
             min_size: self.min_size.to_taffy(rem_size, scale_factor),
             max_size: self.max_size.to_taffy(rem_size, scale_factor),
             aspect_ratio: self.aspect_ratio,
-            margin: self.margin.to_taffy(rem_size, scale_factor),
-            padding: self.padding.to_taffy(rem_size, scale_factor),
-            border: border_widths_to_taffy(&self.border_widths, rem_size, scale_factor),
+            margin: mirror_auto(self.margin.to_taffy(rem_size, scale_factor)),
+            padding: mirror(self.padding.to_taffy(rem_size, scale_factor)),
+            border: mirror(border_widths_to_taffy(
+                &self.border_widths,
+                rem_size,
+                scale_factor,
+            )),
             align_items: self.align_items.map(Into::into).unwrap_or_default(),
             align_self: self.align_self.map(|x| x.into()),
             align_content: self.align_content.map(Into::into).unwrap_or_default(),

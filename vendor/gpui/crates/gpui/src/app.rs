@@ -1405,6 +1405,11 @@ impl App {
         self.platform.graphical_environment()
     }
 
+    /// Hides the cursor until the mouse moves, for input that comes from neither mouse nor keyboard.
+    pub fn hide_cursor_until_mouse_moves(&self) {
+        self.platform.hide_cursor_until_mouse_moves();
+    }
+
     /// Returns the current policy for hiding the cursor in response to
     /// keyboard input.
     pub fn cursor_hide_mode(&self) -> CursorHideMode {
@@ -1534,25 +1539,32 @@ impl App {
         let mut tracked_entities =
             std::mem::take(self.tracked_entities.entry(window_handle.id).or_default());
         for entity in tracked_entities.iter() {
-            self.window_invalidators_by_entity
-                .entry(*entity)
-                .and_modify(|windows| {
-                    windows.remove(&window_handle.id);
-                });
+            if !entities.contains(entity)
+                && let Some(windows) = self.window_invalidators_by_entity.get_mut(entity)
+            {
+                windows.remove(&window_handle.id);
+                if windows.is_empty() {
+                    self.window_invalidators_by_entity.remove(entity);
+                }
+            }
         }
+        let multi_window = self.windows.len() > 1;
         for entity in entities.iter() {
-            self.window_invalidators_by_entity
-                .entry(*entity)
-                .or_default()
-                .insert(window_handle.id, invalidator.clone());
-            self.current_window_by_entity
-                .insert(*entity, window_handle.id);
+            if !tracked_entities.contains(entity) {
+                self.window_invalidators_by_entity
+                    .entry(*entity)
+                    .or_default()
+                    .insert(window_handle.id, invalidator.clone());
+                self.current_window_by_entity
+                    .insert(*entity, window_handle.id);
+            } else if multi_window {
+                self.current_window_by_entity
+                    .insert(*entity, window_handle.id);
+            }
         }
         tracked_entities.clear();
-        tracked_entities.extend(entities.iter().copied());
-        self.tracked_entities
-            .insert(window_handle.id, tracked_entities);
-        self.entities.restore_accessed(entities);
+        self.tracked_entities.insert(window_handle.id, entities);
+        self.entities.restore_accessed(tracked_entities);
     }
 
     pub(crate) fn new_observer(&mut self, key: EntityId, value: Handler) -> Subscription {
@@ -3215,14 +3227,20 @@ impl App {
 
     pub(crate) fn asset_entry<A: Asset>(&mut self, source: &A::Source) -> &CachedLoad<A::Output> {
         let asset_id = (TypeId::of::<A>(), hash(source));
-        if !self.loading_assets.contains_key(&asset_id) {
+        let entry = if self.loading_assets.contains_key(&asset_id) {
+            self.loading_assets
+                .get(&asset_id)
+                .expect("asset entry checked above")
+        } else {
             let future = A::load(source.clone(), self);
             let entry = CachedLoad::new(future, self);
-            self.loading_assets.insert(asset_id, Box::new(entry));
-        }
-        self.loading_assets
-            .get(&asset_id)
-            .and_then(|entry| entry.downcast_ref())
+            &*self
+                .loading_assets
+                .entry(asset_id)
+                .or_insert_with(|| Box::new(entry))
+        };
+        entry
+            .downcast_ref()
             .expect("asset cache entries are keyed by their asset type")
     }
 
@@ -3243,24 +3261,25 @@ impl App {
 
     /// Tell GPUI that an entity has changed and observers of it should be notified.
     pub fn notify(&mut self, entity_id: EntityId) {
-        let window_invalidators = self
-            .window_invalidators_by_entity
-            .remove(&entity_id)
-            .unwrap_or_default();
-
         // `window_invalidators_by_entity` is monotonic, so an entry alone
         // doesn't mean the window is currently rendering the entity. Filter
         // through `tracked_entities` to keep invalidation tight to windows
         // that actually display this entity right now.
-        let live_invalidators: SmallVec<[WindowInvalidator; 2]> = window_invalidators
-            .iter()
-            .filter(|(window_id, _)| {
-                self.tracked_entities
-                    .get(window_id)
-                    .is_some_and(|set| set.contains(&entity_id))
+        let live_invalidators: SmallVec<[WindowInvalidator; 2]> = self
+            .window_invalidators_by_entity
+            .get(&entity_id)
+            .map(|window_invalidators| {
+                window_invalidators
+                    .iter()
+                    .filter(|(window_id, _)| {
+                        self.tracked_entities
+                            .get(window_id)
+                            .is_some_and(|set| set.contains(&entity_id))
+                    })
+                    .map(|(_, invalidator)| invalidator.clone())
+                    .collect()
             })
-            .map(|(_, invalidator)| invalidator.clone())
-            .collect();
+            .unwrap_or_default();
 
         if live_invalidators.is_empty() {
             if self.pending_notifications.insert(entity_id) {
@@ -3271,13 +3290,6 @@ impl App {
             for invalidator in &live_invalidators {
                 invalidator.invalidate_view(entity_id, self);
             }
-        }
-
-        // Keep an entry only while a window holds one. An empty entry for an entity that was
-        // already released would never be removed.
-        if !window_invalidators.is_empty() {
-            self.window_invalidators_by_entity
-                .insert(entity_id, window_invalidators);
         }
     }
 

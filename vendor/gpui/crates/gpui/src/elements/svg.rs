@@ -1,8 +1,4 @@
-use std::{
-    hash::{Hash, Hasher},
-    path::Path,
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use crate::{
     App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
@@ -53,9 +49,7 @@ impl Svg {
     /// The SVG will be rendered directly from the provided bytes.
     pub fn data(mut self, data: &[u8]) -> Self {
         // Generate a unique deterministic path based on the data hash for caching
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        data.hash(&mut hasher);
-        let hash = hasher.finish();
+        let hash = crate::hash(&data);
         let path = SharedString::from(format!("__binary_svg__{}", hash));
         self.data = Some(Arc::from(data));
         self.data_path = Some(path);
@@ -157,7 +151,9 @@ impl Element for Svg {
                 let scale_factor = window.scale_factor();
                 let animation = self
                     .transformation
-                    .filter(|timed| timed.is_animated() && !cx.reduce_motion())
+                    .filter(|timed| {
+                        timed.is_animated() && (timed.is_essential() || !cx.reduce_motion())
+                    })
                     .map(|timed| SpriteAnimation::new(timed, center, scale_factor));
                 // Without an animation, such as with reduced motion, the SVG is
                 // drawn at its starting transformation.

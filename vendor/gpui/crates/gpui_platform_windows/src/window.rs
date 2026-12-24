@@ -11,7 +11,7 @@ use std::{
     rc::{Rc, Weak},
     str::FromStr,
     sync::{
-        Arc, Once,
+        Arc, Once, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -168,6 +168,9 @@ struct WindowsWindowState {
     /// Set when GPUI wants a frame. The vsync worker clears it when it
     /// invalidates the window.
     frame_requested: Arc<AtomicBool>,
+    /// Tracks the last observed `is_shown_and_not_minimized` state to avoid
+    /// spurious vsync wakes on pure move/z-order changes when idle.
+    last_shown: AtomicBool,
     input_handler: Cell<Option<PlatformInputHandler>>,
     ime_enabled: Cell<bool>,
     pending_surrogate: Cell<Option<u16>>,
@@ -269,6 +272,7 @@ impl WindowsWindowState {
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             frame_requested: Arc::new(AtomicBool::new(false)),
+            last_shown: AtomicBool::new(false),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -527,8 +531,24 @@ impl WindowsWindowInner {
     }
 
     fn wake_vsync_if_shown(&self) {
-        if !self.destroyed.get()
-            && is_shown_and_not_minimized(self.hwnd)
+        if self.destroyed.get() {
+            return;
+        }
+        let shown = is_shown_and_not_minimized(self.hwnd);
+        self.state.last_shown.store(shown, Ordering::Relaxed);
+        if shown && let Some(platform) = self.resources.platform.upgrade() {
+            platform.wake_vsync();
+        }
+    }
+
+    fn wake_vsync_if_needed(&self) {
+        if self.destroyed.get() {
+            return;
+        }
+        let shown = is_shown_and_not_minimized(self.hwnd);
+        let was_shown = self.state.last_shown.swap(shown, Ordering::Relaxed);
+        if shown
+            && (!was_shown || self.state.frame_requested.load(Ordering::Acquire))
             && let Some(platform) = self.resources.platform.upgrade()
         {
             platform.wake_vsync();
@@ -2273,7 +2293,7 @@ unsafe extern "system" fn window_procedure(
         // WM_SHOWWINDOW can precede the visibility change. Let DefWindowProc
         // deliver nested size messages and restore the frame callback first.
         if matches!(msg, WM_WINDOWPOSCHANGED | WM_STYLECHANGED | WM_SIZE) {
-            inner.wake_vsync_if_shown();
+            inner.wake_vsync_if_needed();
         }
         result
     } else {
@@ -2471,39 +2491,45 @@ fn set_window_composition_attribute(
     unsafe {
         type SetWindowCompositionAttributeType =
             unsafe extern "system" fn(HWND, *mut WINDOWCOMPOSITIONATTRIBDATA) -> BOOL;
-        let module_name = PCSTR::from_raw(c"user32.dll".as_ptr() as *const u8);
-        if let Some(user32) = GetModuleHandleA(module_name)
-            .context("Unable to get user32.dll handle")
-            .log_err()
-        {
-            let func_name = PCSTR::from_raw(c"SetWindowCompositionAttribute".as_ptr() as *const u8);
-            let Some(raw_set_window_composition_attribute) = GetProcAddress(user32, func_name)
-            else {
-                return;
-            };
-            let set_window_composition_attribute: SetWindowCompositionAttributeType =
-                std::mem::transmute(raw_set_window_composition_attribute);
-            let mut color = color.unwrap_or_default();
-            let is_acrylic = state == 4;
-            if is_acrylic && color.3 == 0 {
-                color.3 = 1;
-            }
-            let accent = AccentPolicy {
-                accent_state: state,
-                accent_flags: if is_acrylic { 0 } else { 2 },
-                gradient_color: (color.0 as u32)
-                    | ((color.1 as u32) << 8)
-                    | ((color.2 as u32) << 16)
-                    | ((color.3 as u32) << 24),
-                animation_id: 0,
-            };
-            let mut data = WINDOWCOMPOSITIONATTRIBDATA {
-                attrib: 0x13,
-                pv_data: &accent as *const _ as *mut _,
-                cb_data: std::mem::size_of::<AccentPolicy>(),
-            };
-            let _ = set_window_composition_attribute(hwnd, &mut data as *mut _ as _);
+        static SET_WINDOW_COMPOSITION_ATTRIBUTE: OnceLock<
+            Option<SetWindowCompositionAttributeType>,
+        > = OnceLock::new();
+        let Some(set_window_composition_attribute) =
+            SET_WINDOW_COMPOSITION_ATTRIBUTE.get_or_init(|| {
+                let module_name = PCSTR::from_raw(c"user32.dll".as_ptr() as *const u8);
+                let user32 = GetModuleHandleA(module_name)
+                    .context("Unable to get user32.dll handle")
+                    .log_err()?;
+                let func_name =
+                    PCSTR::from_raw(c"SetWindowCompositionAttribute".as_ptr() as *const u8);
+                let raw_set_window_composition_attribute = GetProcAddress(user32, func_name)?;
+                Some(std::mem::transmute::<_, SetWindowCompositionAttributeType>(
+                    raw_set_window_composition_attribute,
+                ))
+            })
+        else {
+            return;
+        };
+        let mut color = color.unwrap_or_default();
+        let is_acrylic = state == 4;
+        if is_acrylic && color.3 == 0 {
+            color.3 = 1;
         }
+        let accent = AccentPolicy {
+            accent_state: state,
+            accent_flags: if is_acrylic { 0 } else { 2 },
+            gradient_color: (color.0 as u32)
+                | ((color.1 as u32) << 8)
+                | ((color.2 as u32) << 16)
+                | ((color.3 as u32) << 24),
+            animation_id: 0,
+        };
+        let mut data = WINDOWCOMPOSITIONATTRIBDATA {
+            attrib: 0x13,
+            pv_data: &accent as *const _ as *mut _,
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        let _ = set_window_composition_attribute(hwnd, &mut data as *mut _ as _);
     }
 }
 

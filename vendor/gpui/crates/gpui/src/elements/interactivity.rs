@@ -1,3 +1,4 @@
+use crate::elements::fade::{Fade, Touched};
 use crate::elements::interactivity::tooltip::{
     ActiveTooltip, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
@@ -1655,6 +1656,15 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Its colors also fade when it is given others, and not only for the mouse.
+    fn fades(mut self) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().fades = true;
+        self
+    }
+
     /// Set the given styles to be applied when this element is active.
     fn active(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self
     where
@@ -1958,6 +1968,7 @@ pub struct Interactivity {
     pub(crate) in_focus_style: Option<ConditionalStyle>,
     pub(crate) focus_visible_style: Option<ConditionalStyle>,
     pub(crate) hover_style: Option<ConditionalStyle>,
+    pub(crate) fades: bool,
     pub(crate) group_hover_style: Option<GroupStyle>,
     pub(crate) active_style: Option<ConditionalStyle>,
     pub(crate) group_active_style: Option<GroupStyle>,
@@ -2118,6 +2129,10 @@ impl Interactivity {
 
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
+            if window.reveal_focus && focus_handle.is_focused(window) {
+                window.reveal_focus = false;
+                window.focus_bounds = Some(bounds);
+            }
 
             if window.a11y.is_active() {
                 if let Some(global_id) = global_id {
@@ -2219,9 +2234,14 @@ impl Interactivity {
                                 } else {
                                     false
                                 };
+                            let focus_beside = window.focus_bounds.take();
                             let result = window.with_element_opacity(style.opacity, |window| {
                                 f(&style, scroll_offset, hitbox, window, cx)
                             });
+                            match window.focus_bounds {
+                                Some(focused) => self.scroll_to_focus(focused, bounds, window),
+                                None => window.focus_bounds = focus_beside,
+                            }
                             if pushed_group {
                                 window.prepaint_group_hover.pop();
                             }
@@ -2231,6 +2251,53 @@ impl Interactivity {
                 })
             },
         )
+    }
+
+    /// Scrolls until the tab stop at `focused`, with some room for its ring, is within `bounds`.
+    fn scroll_to_focus(
+        &self,
+        focused: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+    ) {
+        const ROOM: Pixels = Pixels(12.);
+        let Some(scroll_offset) = self.scroll_offset.as_ref() else {
+            return;
+        };
+        let distance = |start: Pixels, end: Pixels, from: Pixels, to: Pixels| {
+            if start - ROOM < from {
+                from - (start - ROOM)
+            } else if end + ROOM > to {
+                (to - (end + ROOM)).max(from - (start - ROOM))
+            } else {
+                Pixels::ZERO
+            }
+        };
+        let way = point(
+            distance(
+                focused.left(),
+                focused.right(),
+                bounds.left(),
+                bounds.right(),
+            ),
+            distance(
+                focused.top(),
+                focused.bottom(),
+                bounds.top(),
+                bounds.bottom(),
+            ),
+        );
+        let mut offset = scroll_offset.borrow_mut();
+        let before = *offset;
+        offset.x =
+            (offset.x + PrecisePixels::from(way.x)).clamp(-self.scroll_max.x, PrecisePixels::ZERO);
+        offset.y =
+            (offset.y + PrecisePixels::from(way.y)).clamp(-self.scroll_max.y, PrecisePixels::ZERO);
+        if *offset != before {
+            let moved = offset.map(Pixels::from) - before.map(Pixels::from);
+            window.focus_bounds = Some(focused + moved);
+            window.request_animation_frame();
+        }
     }
 
     fn should_insert_hitbox(&self, style: &Style, window: &Window, cx: &App) -> bool {
@@ -2617,11 +2684,17 @@ impl Interactivity {
             window.on_element_mouse_event(hitbox, listener);
         }
 
-        if self.hover_style.is_some()
-            && let Some(hover_state) = element_state
+        if self.hover_style.is_some() {
+            // An element without an id keeps no state, so it remembers how it was painted.
+            let hover_state = element_state
                 .as_ref()
                 .and_then(|state| state.hover_state.clone())
-        {
+                .unwrap_or_else(|| {
+                    Rc::new(RefCell::new(ElementHoverState {
+                        element: hitbox.is_hovered(window),
+                        ..Default::default()
+                    }))
+                });
             let hitbox_id = hitbox.id;
             let current_view = window.current_view();
 
@@ -3199,6 +3272,7 @@ impl Interactivity {
         cx: &mut App,
     ) -> Style {
         let mut style = Style::default();
+        let mut touched = Touched::default();
         style.refine(&self.base_style);
 
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
@@ -3216,7 +3290,7 @@ impl Interactivity {
 
             if let Some(focus_visible_style) = self.focus_visible_style.as_ref()
                 && focus_handle.is_focused(window)
-                && window.last_input_was_keyboard()
+                && window.is_focus_visible()
             {
                 style.refine(focus_visible_style);
             }
@@ -3239,6 +3313,7 @@ impl Interactivity {
                     false
                 };
 
+                touched.is_over_group = is_group_hovered;
                 if is_group_hovered {
                     style.refine(&group_hover.style);
                 }
@@ -3258,6 +3333,7 @@ impl Interactivity {
                     false
                 };
 
+                touched.is_over = is_hovered;
                 if is_hovered {
                     style.refine(hover_style);
                 }
@@ -3304,7 +3380,23 @@ impl Interactivity {
             if let Some(active_style) = self.active_style.as_ref()
                 && clicked_state.element
             {
+                touched.is_down = true;
                 style.refine(active_style)
+            }
+        }
+
+        let answers = self.hover_style.is_some()
+            || self.group_hover_style.is_some()
+            || self.active_style.is_some();
+        if (answers || self.fades)
+            && let Some(state) = element_state
+        {
+            let mut fade = state.fade.borrow_mut();
+            // Only the paint knows what is under the mouse now.
+            if hitbox.is_some() || fade.is_touched(touched) {
+                fade.apply(&mut style, touched, self.fades, window, cx);
+            } else {
+                fade.stay(&mut style);
             }
         }
 
@@ -3405,6 +3497,7 @@ pub struct InteractiveElementState {
     pub(crate) focus_handle: Option<FocusHandle>,
     pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
     pub(crate) hover_state: Option<Rc<RefCell<ElementHoverState>>>,
+    fade: RefCell<Fade>,
     pub(crate) hover_listener_state: Option<Rc<RefCell<bool>>>,
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
     /// Set to the window's [`focus_generation`](crate::Window::focus_generation)
@@ -4299,6 +4392,40 @@ mod tests {
         assert_eq!(render_count.get(), initial_render_count + 2);
         assert_eq!(anonymous_paint_count.get(), 1);
         assert_eq!(stateful_width.get(), px(10.));
+    }
+
+    #[gpui::test]
+    fn a_hover_style_shows_without_an_id(cx: &mut TestAppContext) {
+        struct Plain(Rc<Cell<usize>>);
+        impl Render for Plain {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div()
+                    .size_full()
+                    .child(div().size(px(20.)).hover(|style| style.opacity(0.5)))
+            }
+        }
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let renders = renders.clone();
+            move |_, _| Plain(renders)
+        });
+        let window = AnyWindowHandle::from(window);
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_mouse_move(point(px(50.), px(50.)), cx);
+        })
+        .unwrap();
+        cx.run_frame();
+        let before = renders.get();
+        for (at, expected) in [(10., 1), (12., 1), (50., 2), (60., 2)] {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_mouse_move(point(px(at), px(at)), cx)
+            })
+            .unwrap();
+            cx.run_frame();
+            assert_eq!(renders.get() - before, expected, "at {at}");
+        }
     }
 
     struct HoverListenerLayoutTestView {

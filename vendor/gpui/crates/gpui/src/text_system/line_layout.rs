@@ -473,7 +473,14 @@ impl LineLayout {
         let mut current_segment: Option<Range<usize>> = None;
         let mut previous = None;
         let mut plan = Vec::with_capacity(self.runs.iter().map(|run| run.glyphs.len()).sum());
-        for glyph in self.runs.iter().flat_map(|run| &run.glyphs) {
+        let glyphs = self.runs.iter().flat_map(|run| &run.glyphs);
+        // In the order in which they are read.
+        let glyphs = if self.is_leftwards() {
+            itertools::Either::Left(glyphs.rev())
+        } else {
+            itertools::Either::Right(glyphs)
+        };
+        for glyph in glyphs {
             let index = cluster_starts[glyph.index];
             if previous.replace(index) == Some(index) {
                 plan.push(Break::Continuation);
@@ -514,6 +521,9 @@ impl LineLayout {
     ) -> SmallVec<[WrapBoundary; 1]> {
         use super::line_wrapper::WrapState;
 
+        if self.is_leftwards() {
+            return self.wrap_leftwards(plan, wrap_width, max_lines);
+        }
         let mut boundaries = SmallVec::new();
         let mut wrapping = WrapState::new(WrapBoundary {
             run_ix: 0,
@@ -550,6 +560,71 @@ impl LineLayout {
             }
         }
 
+        boundaries
+    }
+
+    /// Whether the line begins at its right, as Arabic does.
+    fn is_leftwards(&self) -> bool {
+        let mut glyphs = self.runs.iter().flat_map(|run| &run.glyphs);
+        let first = glyphs.next().map(|glyph| glyph.index);
+        first > glyphs.next_back().map(|glyph| glyph.index).or(first)
+    }
+
+    /// The same as [`Self::wrap`] from the right, with its plan. The first row is the last part of the line
+    /// in paint order.
+    fn wrap_leftwards(
+        &self,
+        plan: &[Break],
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+    ) -> SmallVec<[WrapBoundary; 1]> {
+        use super::line_wrapper::WrapState;
+
+        // Each cluster with its first glyph in paint order, where the left of it is.
+        let mut clusters: Vec<(WrapBoundary, Pixels, Break)> = Vec::new();
+        let glyphs = self
+            .runs
+            .iter()
+            .enumerate()
+            .rev()
+            .flat_map(|(run_ix, run)| {
+                run.glyphs
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(move |(glyph_ix, glyph)| {
+                        (WrapBoundary { run_ix, glyph_ix }, glyph.position.x)
+                    })
+            });
+        for ((at, x), &choice) in glyphs.zip(plan) {
+            match clusters.last_mut() {
+                Some(cluster) if choice == Break::Continuation => {
+                    (cluster.0, cluster.1) = (at, cluster.1.min(x))
+                }
+                _ => clusters.push((at, x, choice)),
+            }
+        }
+        let mut boundaries = SmallVec::new();
+        let mut wrapping = WrapState::new(0);
+        let mut read = Pixels::ZERO;
+        for (index, (_, x, choice)) in clusters.iter().enumerate() {
+            if *choice == Break::Preferred {
+                wrapping.prefer((index, read));
+            }
+            let next = self.width - *x;
+            while let Some((index, _)) = wrapping.next_break((index, read), next, wrap_width) {
+                if let Some(max_lines) = max_lines
+                    && boundaries.len() >= max_lines.saturating_sub(1)
+                {
+                    boundaries.reverse();
+                    return boundaries;
+                }
+                // What was read before it begins the row above, seen from the left.
+                boundaries.extend(index.checked_sub(1).map(|before| clusters[before].0));
+            }
+            read = next;
+        }
+        boundaries.reverse();
         boundaries
     }
 }
@@ -599,10 +674,18 @@ impl<'a> VisualRow<'a> {
         layout: &'a LineLayout,
         boundaries: &'a [WrapBoundary],
     ) -> impl ExactSizeIterator<Item = Self> {
-        (0..boundaries.len() + 1).map(move |i| Self {
-            layout,
-            start: i.checked_sub(1).map(|previous| boundaries[previous]),
-            end: boundaries.get(i).copied(),
+        let is_leftwards = !boundaries.is_empty() && layout.is_leftwards();
+        (0..boundaries.len() + 1).map(move |i| {
+            let i = if is_leftwards {
+                boundaries.len() - i
+            } else {
+                i
+            };
+            Self {
+                layout,
+                start: i.checked_sub(1).map(|previous| boundaries[previous]),
+                end: boundaries.get(i).copied(),
+            }
         })
     }
 
@@ -980,11 +1063,18 @@ impl<'a> PlacedLine<'a> {
 
     fn row_position_for_index(self, index: usize, affinity: WrapAffinity) -> Option<Point<Pixels>> {
         let at = self.layout.glyph_for_index(index);
+        let is_leftwards = self.layout.is_leftwards();
         let ix = at.map_or(self.boundaries.len(), |at| {
-            self.boundaries.partition_point(|&boundary| match affinity {
-                WrapAffinity::Upstream => boundary < at,
-                WrapAffinity::Downstream => boundary <= at,
-            })
+            let before = self.boundaries.partition_point(|&boundary| match affinity {
+                // There a boundary is the end of its row and not where the next one begins.
+                WrapAffinity::Upstream if !is_leftwards => boundary < at,
+                _ => boundary <= at,
+            });
+            if is_leftwards {
+                self.boundaries.len() - before
+            } else {
+                before
+            }
         });
         let placed = self.rows().nth(ix)?;
         let x = match at {
@@ -2151,9 +2241,16 @@ mod tests {
                 unwrapped_layout: Arc::new(line),
                 wrap_width: Some(width),
             };
+            // What begins at its right is broken from there.
+            let is_leftwards = order[0].1 > order[order.len() - 1].1;
+            let rows = if is_leftwards { order.rchunks(columns).collect_vec() } else { order.chunks(columns).collect_vec() };
             let mut source_rows = vec![0; cells.len()];
-            for (i, &(logical, index)) in order.iter().enumerate() {
-                source_rows[logical] = i / columns;
+            for (row, chunk) in rows.iter().enumerate() {
+                for &(logical, _) in *chunk {
+                    source_rows[logical] = row;
+                }
+            }
+            for (i, &(_, index)) in order.iter().enumerate() {
                 prop_assert_eq!(layout.unwrapped_layout.font_id_for_index(index), Some(fonts[i]));
                 prop_assert_eq!(layout.unwrapped_layout.x_for_index(index), px(8.) * i);
             }
@@ -2162,13 +2259,14 @@ mod tests {
             prop_assert_eq!(layout.source_breaks().collect_vec(), breaks);
             for (align, inset) in [(TextAlign::Left, 0.), (TextAlign::Center, 0.5), (TextAlign::Right, 1.)] {
                 let placed = layout.placed(px(17.), align, px(100.));
-                for (row, chunk) in order.chunks(columns).enumerate() {
+                for (row, chunk) in rows.iter().enumerate() {
                     let left = (100. - chunk.len() as f32 * 8.) * inset;
                     for (column, &(_, index)) in chunk.iter().enumerate() {
                         let pos = point(px(left + column as f32 * 8.), px(17.) * row);
                         prop_assert_eq!(placed.position_for_index(index, WrapAffinity::Downstream), Some(pos));
                         prop_assert_eq!(placed.index_for_position(pos), Ok(index));
-                        let next = order.get(row * columns + column + 1).map_or(text.len(), |&(_, ix)| ix);
+                        let after = order.iter().position(|&(_, ix)| ix == index).unwrap() + 1;
+                        let next = order.get(after).map_or(text.len(), |&(_, ix)| ix);
                         for (dx, expected) in [(4., index), (5., next)] {
                             prop_assert_eq!(placed.closest_index_for_position(pos + point(px(dx), px(1.))), Ok(expected));
                         }
@@ -2267,7 +2365,11 @@ mod tests {
                 };
                 prop_assert_eq!(layout.source_breaks().collect_vec(), &breaks[..]);
                 prop_assert_eq!(layout.row_count(), groups.len());
-                for (row, (_, indices, advance)) in layout.rows().zip(&groups) {
+                let mut rows = layout.rows().collect_vec();
+                if layout.unwrapped_layout.is_leftwards() {
+                    rows.reverse();
+                }
+                for (row, (_, indices, advance)) in rows.into_iter().zip(&groups) {
                     let actual = row.runs().flat_map(|(_, glyphs)| glyphs).map(|g| g.index).collect_vec();
                     prop_assert_eq!(actual, &indices[..]);
                     prop_assert_eq!(row.width(), px(*advance));
@@ -2317,7 +2419,13 @@ mod tests {
     #[test]
     fn test_wrap_right_to_left_text() {
         for (text, indices, expected_boundaries) in [
-            ("אבג דהו", vec![11, 9, 7, 6, 4, 2, 0], vec![4]),
+            ("אבג דהו", vec![11, 9, 7, 6, 4, 2, 0], vec![3]),
+            // The first row is what is read first, however much stays for the last one.
+            (
+                "אבג דהו זח",
+                vec![16, 14, 13, 11, 9, 7, 6, 4, 2, 0],
+                vec![2, 6],
+            ),
             ("a אבג b", vec![0, 1, 6, 4, 2, 8, 9], vec![2, 6]),
         ] {
             let mut layout = make_layout(

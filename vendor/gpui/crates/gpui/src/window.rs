@@ -16,15 +16,16 @@ use crate::{
     FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
     InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
     Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, NativeViewId, PaintRenderPass, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderPass, RenderImage, RenderSvgParams,
-    ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
-    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    MouseUpEvent, NativeViewId, PaintRenderPass, PaintedPath, Path, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage,
+    RenderPass, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId,
+    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -99,6 +100,7 @@ use frame_records::{
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
 use native_view::NativeViewState;
+pub use replay::Painted;
 #[cfg(debug_assertions)]
 pub use style::DebugBelow;
 use tab_stop::TabStopMap;
@@ -875,6 +877,7 @@ pub(crate) struct Frame {
     pub(crate) deferred_draws: SlotMap<DeferredDrawId, DeferredDraw>,
     active_deferred_draws: Vec<DeferredDrawId>,
     painted_images: Vec<ImageTileKey>,
+    scratch_replay_ops: Vec<crate::scene::PaintOperation>,
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1035,6 +1038,7 @@ impl Frame {
             deferred_draws: SlotMap::with_key(),
             active_deferred_draws: Vec::new(),
             painted_images: Vec::new(),
+            scratch_replay_ops: Vec::new(),
 
             #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
             debug_bounds: FxHashMap::default(),
@@ -1262,6 +1266,7 @@ pub struct Window {
     pub(crate) handle: AnyWindowHandle,
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
+    should_close: Option<Rc<dyn Fn(&mut Window, &mut App) -> bool>>,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     pub(crate) display_id: Option<DisplayId>,
     pub(crate) display_observers: SingleSubscriberSet<AnyObserver>,
@@ -1283,8 +1288,9 @@ pub struct Window {
     /// a given rem size.
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     viewport_size: Size<Pixels>,
-    layout_engine: Option<TaffyLayoutEngine>,
+    pub(crate) layout_engine: Option<TaffyLayoutEngine>,
     prepaint_layout_id: Option<LayoutId>,
+    pub(crate) right_to_left: bool,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
@@ -1318,6 +1324,8 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    /// How much larger everything is than the platform asks for.
+    zoom: f32,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
@@ -1337,6 +1345,11 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    /// Set by a key and cleared by a press. Moving the mouse leaves it alone.
+    focus_visible: bool,
+    /// Focus has moved to another tab stop, which may have to be scrolled to.
+    pub(crate) reveal_focus: bool,
+    pub(crate) focus_bounds: Option<Bounds<Pixels>>,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2443,6 +2456,7 @@ impl Window {
             handle,
             invalidator,
             removed: false,
+            should_close: None,
             platform_window,
             display_id,
             display_observers: SingleSubscriberSet::new(),
@@ -2460,6 +2474,7 @@ impl Window {
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
             prepaint_layout_id: None,
+            right_to_left: crate::is_right_to_left(),
             root: None,
             element_id_stack: ElementIdStack::default(),
             text_style_stack: Vec::new(),
@@ -2489,6 +2504,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            zoom: 1.0,
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
@@ -2503,6 +2519,9 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
             last_input_modality: InputModality::Mouse,
+            focus_visible: false,
+            reveal_focus: false,
+            focus_bounds: None,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -3082,22 +3101,96 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
-        let scale_factor = self.platform_window.scale_factor();
-        if self.scale_factor != scale_factor {
-            self.scale_factor = scale_factor;
-            if let Some(layout_engine) = self.layout_engine.as_mut() {
-                layout_engine.clear_layout_cache();
-            }
-        }
-        self.viewport_size = self.platform_window.content_size();
+        self.measure();
         cx.sync_window_update_display(self);
-        self.mouse_position = self.platform_window.mouse_position();
 
         self.refresh();
 
         self.bounds_observers
             .clone()
             .retain(|callback| callback(self, cx));
+    }
+
+    fn measure(&mut self) {
+        let scale_factor = self.platform_window.scale_factor() * self.zoom;
+        if self.scale_factor != scale_factor {
+            self.scale_factor = scale_factor;
+            if let Some(layout_engine) = self.layout_engine.as_mut() {
+                layout_engine.clear_layout_cache();
+            }
+        }
+        let zoom = self.zoom;
+        self.viewport_size = self.platform_window.content_size().map(|side| side / zoom);
+        self.mouse_position = self.platform_window.mouse_position().map(|way| way / zoom);
+    }
+
+    /// How much larger everything in the window is than the platform asks for.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Makes everything in the window larger or smaller, as if its display had another scale. The
+    /// viewport has room for less or more then, and the window itself stays as large as it is.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        debug_assert!(zoom.is_finite() && zoom > 0.0);
+        if self.zoom != zoom {
+            self.zoom = zoom;
+            self.measure();
+            self.refresh();
+        }
+    }
+
+    /// Shows what has the focus, as after a key. For input that is like a keyboard but isn't one.
+    pub fn show_focus(&mut self) {
+        if !self.focus_visible || self.last_input_modality != InputModality::Keyboard {
+            (self.focus_visible, self.last_input_modality) = (true, InputModality::Keyboard);
+            self.refresh();
+        }
+    }
+
+    /// The platform doesn't know of the zoom, so its places are without it.
+    fn zoom_event(&self, event: &mut PlatformInput) {
+        let zoom = self.zoom;
+        if zoom == 1.0 {
+            return;
+        }
+        let place = |at: &mut Point<Pixels>| *at = at.map(|way| way / zoom);
+        match event {
+            PlatformInput::MouseMove(event) => place(&mut event.position),
+            PlatformInput::MouseDown(event) => place(&mut event.position),
+            PlatformInput::MouseUp(event) => place(&mut event.position),
+            PlatformInput::MouseExited(event) => place(&mut event.position),
+            PlatformInput::MousePressure(event) => place(&mut event.position),
+            PlatformInput::Scroll(event) => {
+                place(&mut event.position);
+                if let crate::ScrollDelta::Pixels(delta) = &mut event.delta {
+                    place(delta);
+                }
+            }
+            PlatformInput::Pinch(event) => place(&mut event.position),
+            PlatformInput::Touch(event) => {
+                place(&mut event.position);
+                event.predicted_position.as_mut().map(place);
+            }
+            PlatformInput::LongPress(event) => {
+                place(&mut event.start_position);
+                place(&mut event.position);
+            }
+            PlatformInput::TouchDrag(event) => {
+                place(&mut event.start_position);
+                place(&mut event.position);
+            }
+            PlatformInput::FileDrop(
+                FileDropEvent::Entered { position, .. }
+                | FileDropEvent::Pending { position }
+                | FileDropEvent::Submit { position },
+            ) => place(position),
+            PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_)
+            | PlatformInput::BackGesture(_)
+            | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => {}
+        }
     }
 
     fn display_changed(handle: AnyWindowHandle, cx: &mut App) {
@@ -3885,9 +3978,14 @@ impl Window {
     }
 
     /// Returns true if the last input event was keyboard-based (key press, tab navigation, etc.)
-    /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
     pub fn last_input_was_keyboard(&self) -> bool {
         self.last_input_modality == InputModality::Keyboard
+    }
+
+    /// Whether to show which element has focus. That is so from a key press until the next press of
+    /// the mouse or a finger. Moving the mouse changes nothing.
+    pub fn is_focus_visible(&self) -> bool {
+        self.focus_visible
     }
 
     /// Returns whether the last input event came from a touch screen.
@@ -3928,6 +4026,7 @@ impl Window {
             || self.window_profiler.now(),
         );
         self.requested_autoscroll = None;
+        self.focus_bounds = None;
 
         // Restore the previously-used input handler back to its owning record so
         // reusing that record keeps the handler intact.
@@ -4031,7 +4130,7 @@ impl Window {
 
         // Prepaint predicts native-view blocking for hover while painting;
         // after scene finish, the kept scene copy decides event delivery.
-        let kept: FxHashSet<_> = self
+        let kept: SmallVec<[HitboxId; 4]> = self
             .rendered_frame
             .scene
             .native_views
@@ -4157,6 +4256,14 @@ impl Window {
             }
         }
         outcome
+    }
+
+    /// Has the frame that was drawn last drawn again as it is, for render passes that show something
+    /// new without anything else having changed. Nothing is laid out or painted.
+    pub fn present_again(&self) {
+        self.needs_present.set(true);
+        self.platform_window.schedule_frame();
+        self.invalidator.wake_platform();
     }
 
     /// Presents the most recently drawn frame if it hasn't been presented yet.
@@ -4892,7 +4999,7 @@ impl Window {
     /// Obtain the current element opacity. This method should only be called during the
     /// prepaint phase of element drawing.
     #[inline]
-    pub(crate) fn element_opacity(&self) -> f32 {
+    pub fn element_opacity(&self) -> f32 {
         self.invalidator.debug_assert_paint_or_prepaint();
         self.element_opacity
     }
@@ -5755,7 +5862,7 @@ impl Window {
         match animation {
             Some(animation) => self
                 .rendered_frame
-                .insert_animated_sprite(sprite, animation),
+                .insert_animated_sprite(sprite, animation.centered_in(final_bounds)),
             None => self.rendered_frame.insert_primitive(sprite),
         }
 
@@ -6325,6 +6432,28 @@ impl Window {
         self.window_profiler.end_view(start, name, phase);
     }
 
+    /// Whether what is drawn now is laid out from right to left. See [`crate::set_right_to_left`].
+    pub fn is_right_to_left(&self) -> bool {
+        self.right_to_left
+    }
+
+    pub(crate) fn with_direction<R>(
+        &mut self,
+        right_to_left: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let before = std::mem::replace(&mut self.right_to_left, right_to_left);
+        if let Some(layout_engine) = &mut self.layout_engine {
+            layout_engine.right_to_left = right_to_left;
+        }
+        let result = f(self);
+        self.right_to_left = before;
+        if let Some(layout_engine) = &mut self.layout_engine {
+            layout_engine.right_to_left = before;
+        }
+        result
+    }
+
     /// Executes the provided function with the specified image cache.
     pub fn with_image_cache<F, R>(&mut self, image_cache: Option<AnyImageCache>, f: F) -> R
     where
@@ -6543,7 +6672,12 @@ impl Window {
 
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
-    pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+    pub fn dispatch_event(
+        &mut self,
+        mut event: PlatformInput,
+        cx: &mut App,
+    ) -> DispatchEventResult {
+        self.zoom_event(&mut event);
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();
@@ -6580,7 +6714,13 @@ impl Window {
                 self.last_input_modality
             }
         };
-        if self.last_input_modality != old_modality {
+        let focus_was_visible = self.focus_visible;
+        match &event {
+            PlatformInput::KeyDown(_) => self.focus_visible = true,
+            PlatformInput::MouseDown(_) | PlatformInput::Touch(_) => self.focus_visible = false,
+            _ => {}
+        }
+        if self.last_input_modality != old_modality || self.focus_visible != focus_was_visible {
             self.refresh();
         }
 
@@ -7594,6 +7734,7 @@ impl Window {
         self.on_next_frame(|window, cx| {
             if let Some(mut input_handler) = window.platform_window.take_input_handler() {
                 if let Some(bounds) = input_handler.selected_bounds(window, cx) {
+                    let bounds = bounds.map(|way| way * window.zoom);
                     window.platform_window.update_ime_position(bounds);
                 }
                 window.platform_window.set_input_handler(input_handler);
@@ -7798,14 +7939,25 @@ impl Window {
     /// Register a callback that can interrupt the closing of the current window based the returned boolean.
     /// If the callback returns false, the window won't be closed.
     pub fn on_window_should_close(
-        &self,
+        &mut self,
         cx: &App,
         f: impl Fn(&mut Window, &mut App) -> bool + 'static,
     ) {
+        let f = Rc::new(f);
+        self.should_close = Some(f.clone());
         let mut cx = self.to_async(cx);
         self.platform_window.on_should_close(Box::new(move || {
             cx.update(|window, cx| f(window, cx)).unwrap_or(true)
         }))
+    }
+
+    /// Closes the window as its native close button would, which
+    /// [`Self::on_window_should_close`] can prevent.
+    pub fn close_window(&mut self, cx: &mut App) {
+        let should_close = self.should_close.clone();
+        if should_close.is_none_or(|should_close| should_close(self, cx)) {
+            self.remove_window();
+        }
     }
 
     /// Register an action listener on this node for the next frame. The type of action

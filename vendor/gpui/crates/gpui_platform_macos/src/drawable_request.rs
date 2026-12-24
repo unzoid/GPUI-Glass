@@ -1,6 +1,6 @@
 //! Keep at most one drawable ahead of each window. `nextDrawable` can block
 //! for a second and has no nonblocking variant or configurable timeout.
-use crate::renderer::MetalRenderer;
+use crate::renderer::Renderer;
 use gpui::{BackgroundExecutor, DedicatedExecutor};
 use objc2::{
     rc::{Retained, autoreleasepool},
@@ -287,6 +287,9 @@ impl DrawableRequest {
     }
 
     pub(crate) fn prefetch(&self, layer: &CAMetalLayer, executor: &BackgroundExecutor) {
+        if cfg!(feature = "wgpu") {
+            return;
+        }
         self.mailbox
             .queue_if_idle(layer, || self.spawn_worker(executor));
     }
@@ -295,11 +298,11 @@ impl DrawableRequest {
         self.mailbox.discard();
     }
 
-    pub(crate) fn for_draw(
-        &self,
-        renderer: &MetalRenderer,
-        executor: &BackgroundExecutor,
-    ) -> Acquired {
+    pub(crate) fn for_draw(&self, renderer: &Renderer, executor: &BackgroundExecutor) -> Acquired {
+        // wgpu takes its drawables itself.
+        if cfg!(feature = "wgpu") {
+            return Acquired::Synchronous;
+        }
         let layer = renderer.layer().expect("window renderer has a layer");
         let cold_budget = (!executor.is_test()).then_some(COLD_BUDGET);
         self.mailbox.take_for_draw(
@@ -311,9 +314,10 @@ impl DrawableRequest {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "wgpu")))]
 mod tests {
     use super::*;
+    use crate::renderer::MetalRenderer;
     use gpui::{DevicePixels, TestAppContext, size};
     use objc2::Message;
     use objc2_foundation::NSSize;

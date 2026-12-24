@@ -28,6 +28,8 @@ pub(super) struct DirectManipulationHandler {
     scale_factor: Rc<Cell<f32>>,
     /// Whether a touchpad interaction is between its begin and end.
     interacting: Rc<Cell<bool>>,
+    /// Set on `DM_POINTERHITTEST` so `update` runs at least once after contact.
+    pending_update: Cell<bool>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
 }
 
@@ -91,6 +93,7 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 interacting,
+                pending_update: Cell::new(false),
                 pending_events,
             })
         }
@@ -107,11 +110,15 @@ impl DirectManipulationHandler {
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
                 self.viewport.SetContact(pointer_id).log_err();
+                self.pending_update.set(true);
             }
         }
     }
 
     pub(super) fn update(&self) {
+        if !self.pending_update.take() && !self.needs_updates() {
+            return;
+        }
         unsafe {
             self.update_manager.Update(None).log_err();
         }

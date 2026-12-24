@@ -173,16 +173,17 @@ pub use elements::surface;
 pub use elements::{__hash_text_macro_location_unstable_do_not_use, InteractiveTextState};
 pub use elements::{
     Anchored, AnchoredFitMode, AnchoredPositionMode, AnchoredState, Animation, AnimationElement,
-    AnimationExt, Canvas, ContainerQuery, Deferred, DeferredScrollToItem, Div, DivFrameState,
-    DivInspectorState, DragMoveEvent, ElementClickedState, ElementHoverState, FollowMode,
-    HoverListenerMode, ImageCacheElement, ImageStyle, Img, ImgLayoutState, InteractiveElement,
-    InteractiveElementState, InteractiveText, Interactivity, ItemSize, LOADING_DELAY, List,
-    ListAlignment, ListHorizontalSizingBehavior, ListMeasuringBehavior, ListOffset,
-    ListPrepaintState, ListScrollEvent, ListSizingBehavior, ListState, ScrollAnchor, ScrollHandle,
-    ScrollStrategy, SpringAnimationElement, Stateful, StatefulInteractiveElement, StyledImage,
-    StyledText, Surface, SurfaceSource, Svg, Text, TextLayout, UniformList, UniformListDecoration,
-    UniformListFrameState, UniformListScrollHandle, UniformListScrollState, anchored, canvas,
-    container_query, deferred, div, image_cache, img, list, svg, uniform_list,
+    AnimationExt, Canvas, ContainerQuery, Deferred, DeferredScrollToItem, Directed, Div,
+    DivFrameState, DivInspectorState, DragMoveEvent, ElementClickedState, ElementHoverState,
+    FollowMode, HoverListenerMode, ImageCacheElement, ImageStyle, Img, ImgLayoutState,
+    InteractiveElement, InteractiveElementState, InteractiveText, Interactivity, ItemSize,
+    LOADING_DELAY, List, ListAlignment, ListHorizontalSizingBehavior, ListMeasuringBehavior,
+    ListOffset, ListPrepaintState, ListScrollEvent, ListSizingBehavior, ListState, ScrollAnchor,
+    ScrollHandle, ScrollStrategy, SpringAnimationElement, Stateful, StatefulInteractiveElement,
+    StyledImage, StyledText, Surface, SurfaceSource, Svg, Text, TextLayout, UniformList,
+    UniformListDecoration, UniformListFrameState, UniformListScrollHandle, UniformListScrollState,
+    anchored, as_windows_are, canvas, container_query, deferred, div, image_cache, img,
+    is_right_to_left, left_to_right, list, set_right_to_left, svg, uniform_list,
 };
 pub use executor::{
     BackgroundExecutor, DedicatedBuilder, DedicatedExecutor, FallibleTask, ForegroundExecutor,
@@ -362,10 +363,10 @@ pub use window::DebugBelow;
 pub use window::{
     A11ySubtreeBuilder, AnyWindowHandle, ArenaClearNeeded, DEFAULT_WINDOW_SIZE, DismissEvent,
     DispatchEventResult, DispatchPhase, ElementId, FallbackPromptRenderer, FocusOutEvent,
-    Focusable, Hitbox, HitboxBehavior, ManagedView, NativeView, PaintQuad, PendingInputStatus,
-    PendingInputTimeoutStatus, Prompt, PromptHandle, PromptResponse, RenderablePromptHandle,
-    TooltipId, Window, WindowControlArea, WindowHandle, WindowId, fallback_prompt_renderer, fill,
-    outline, quad,
+    Focusable, Hitbox, HitboxBehavior, ManagedView, NativeView, PaintQuad, Painted,
+    PendingInputStatus, PendingInputTimeoutStatus, Prompt, PromptHandle, PromptResponse,
+    RenderablePromptHandle, TooltipId, Window, WindowControlArea, WindowHandle, WindowId,
+    fallback_prompt_renderer, fill, outline, quad,
 };
 
 #[cfg(not(target_family = "wasm"))]

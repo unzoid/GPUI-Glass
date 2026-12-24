@@ -93,6 +93,20 @@ impl<B: Copy + Ord> WrapState<B> {
     }
 }
 
+/// Korean has spaces between words, but the standard also allows a break after every syllable.
+fn is_in_korean_word(text: &str, index: usize) -> bool {
+    let is_korean =
+        |character: char| matches!(character, '\u{1100}'..='\u{11ff}' | '\u{ac00}'..='\u{d7a3}');
+    let is_part = |character: char| is_korean(character) || character.is_ascii_alphanumeric();
+    let (Some(before), Some(after)) = (
+        text[..index].chars().next_back(),
+        text[index..].chars().next(),
+    ) else {
+        return false;
+    };
+    (is_korean(before) || is_korean(after)) && is_part(before) && is_part(after)
+}
+
 impl LineWrapper {
     /// The maximum indent that can be applied to a line.
     pub const MAX_INDENT: u32 = 256;
@@ -505,8 +519,19 @@ impl LineWrapper {
 
     /// The byte offsets in `text` at which a line break is allowed.
     pub(crate) fn break_indices(text: &str) -> impl Iterator<Item = usize> {
-        icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default())
+        // Thai, Lao, Burmese and Khmer have no spaces between words. A model finds most of the words.
+        let has_hidden_words = !text.is_ascii()
+            && text.chars().any(|character| {
+                matches!(character, '\u{e00}'..='\u{eff}' | '\u{1000}'..='\u{109f}' | '\u{1780}'..='\u{17ff}')
+            });
+        let segmenter = if has_hidden_words {
+            icu_segmenter::LineSegmenter::new_lstm(Default::default())
+        } else {
+            icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default())
+        };
+        segmenter
             .segment_str(text)
+            .filter(|&index| !is_in_korean_word(text, index))
     }
 
     #[inline(always)]
@@ -717,6 +742,22 @@ mod tests {
     use crate::{TextRun, WrapBoundary};
     use itertools::Itertools as _;
     use proptest::prelude::*;
+
+    #[test]
+    fn lines_break_between_words_of_korean_and_thai() {
+        let parts = |text: &'static str| {
+            LineWrapper::break_indices(text)
+                .tuple_windows()
+                .map(|(start, end)| &text[start..end])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parts("새 에피소드 TV로 2개"),
+            ["새 ", "에피소드 ", "TV로 ", "2개"]
+        );
+        assert_eq!(parts("新しい話"), ["新", "し", "い", "話"]);
+        assert_eq!(parts("วันนี้อากาศดี"), ["วัน", "นี้", "อากาศ", "ดี"]);
+    }
 
     #[test]
     fn font_installation_evicts_idle_widths_and_rejects_late_returns() {

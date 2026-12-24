@@ -13,13 +13,15 @@ use parking_lot::RwLock;
 use smallvec::SmallVec;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
-    Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow},
+    Graphics::Gdi::{
+        HMONITOR, MONITOR_DEFAULTTONULL, MonitorFromWindow, RDW_INVALIDATE, RedrawWindow,
+    },
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible, PostMessageW},
 };
 
 use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
-use crate::vsync_worker::VsyncWorker;
+use crate::vsync_worker::{VsyncIdleMode, VsyncWorker};
 use crate::window::{WindowsWindowInner, is_cloaked, is_shown_and_not_minimized};
 use crate::wrapper::SafeHwnd;
 
@@ -188,35 +190,75 @@ impl VsyncWindows {
             .any(|window| window.handle.as_raw() == hwnd)
     }
 
+    /// The displays that show presentable windows, each once.
+    pub(crate) fn displays(&self) -> SmallVec<[HMONITOR; 4]> {
+        let mut displays = SmallVec::new();
+        for window in self.windows.read().iter() {
+            if window.presentable.load(Ordering::Relaxed) {
+                // SAFETY: The read lock keeps the HWND registered.
+                let display =
+                    unsafe { MonitorFromWindow(window.handle.as_raw(), MONITOR_DEFAULTTONULL) };
+                if !display.is_invalid() && !displays.contains(&display) {
+                    displays.push(display);
+                }
+            }
+        }
+        displays
+    }
+
     /// Invalidate each presentable window that requested a frame or just
-    /// became presentable. Return whether any window needs the compositor
-    /// clock: an invalidated window may request another frame, and a visible,
-    /// cloaked window can uncloak without a window message.
+    /// became presentable. Returns the idle wait mode for the vsync worker:
+    /// cloaked windows are polled on a slow idle timer instead of spinning at
+    /// full monitor refresh rate, and when no window is shown the worker parks.
+    #[cfg(test)]
     pub(crate) fn request_frames(
         &self,
         worker: &VsyncWorker,
         signal_at: Option<gpui_scheduler::Instant>,
         signal_source: FrameRequestSource,
     ) -> bool {
-        self.request_frames_with(worker, signal_at, signal_source, |hwnd| {
+        self.request_frames_mode(worker, signal_at, signal_source) == VsyncIdleMode::Active
+    }
+
+    pub(crate) fn request_frames_mode(
+        &self,
+        worker: &VsyncWorker,
+        signal_at: Option<gpui_scheduler::Instant>,
+        signal_source: FrameRequestSource,
+    ) -> VsyncIdleMode {
+        self.request_frames_mode_with(worker, signal_at, signal_source, |hwnd| {
             // SAFETY: The HWND remains registered and invalidation does not force synchronous paint.
             unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE) }.ok()
         })
     }
 
+    #[cfg(test)]
     pub(super) fn request_frames_with(
         &self,
         worker: &VsyncWorker,
         signal_at: Option<gpui_scheduler::Instant>,
         signal_source: FrameRequestSource,
-        mut invalidate: impl FnMut(HWND) -> windows_core::Result<()>,
+        invalidate: impl FnMut(HWND) -> windows_core::Result<()>,
     ) -> bool {
+        self.request_frames_mode_with(worker, signal_at, signal_source, invalidate)
+            == VsyncIdleMode::Active
+    }
+
+    pub(super) fn request_frames_mode_with(
+        &self,
+        worker: &VsyncWorker,
+        signal_at: Option<gpui_scheduler::Instant>,
+        signal_source: FrameRequestSource,
+        mut invalidate: impl FnMut(HWND) -> windows_core::Result<()>,
+    ) -> VsyncIdleMode {
         let windows = self.windows.read();
         // A new graphics session may have registered windows while we waited.
         if worker.is_stopped() {
-            return false;
+            return VsyncIdleMode::Park;
         }
         let mut needs_vsync = false;
+        let mut has_cloaked = false;
+        let mut has_presentable = false;
         for window in windows.iter() {
             let hwnd = window.handle.as_raw();
             let shown = is_shown_and_not_minimized(hwnd);
@@ -235,10 +277,13 @@ impl VsyncWindows {
                 .log_err();
             }
             if !presentable {
-                needs_vsync |= shown;
+                if shown {
+                    has_cloaked = true;
+                }
                 window.frame_signal.take();
                 continue;
             }
+            has_presentable = true;
             // Requests made while the window couldn't be presented are kept
             // until now. A window that just became presentable gets a frame
             // either way.
@@ -254,6 +299,14 @@ impl VsyncWindows {
                 window.frame_requested.store(true, Ordering::Release);
             }
         }
-        needs_vsync
+        if needs_vsync {
+            VsyncIdleMode::Active
+        } else if has_cloaked {
+            VsyncIdleMode::Cloaked
+        } else if has_presentable {
+            VsyncIdleMode::Idle
+        } else {
+            VsyncIdleMode::Park
+        }
     }
 }

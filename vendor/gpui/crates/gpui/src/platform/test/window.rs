@@ -117,7 +117,8 @@ impl TestWindow {
     }
 
     #[cfg(feature = "bench-support")]
-    pub(crate) fn take_gpu_stats(&self) -> anyhow::Result<crate::GpuStats> {
+    /// Waits for the frames drawn so far and returns what they cost the graphics card.
+    pub fn take_gpu_stats(&self) -> anyhow::Result<crate::GpuStats> {
         match self.0.lock().renderer.as_mut() {
             Some(renderer) => renderer.take_gpu_stats(),
             None => Err(crate::GpuStatsUnsupported.into()),

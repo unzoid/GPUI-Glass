@@ -4,7 +4,10 @@ use crate::{
     RenderImage, RenderImageParams, Size, Window,
 };
 use anyhow::Result;
-use gpui_util::{ResultExt, collections::FxHashMap};
+use gpui_util::{
+    ResultExt,
+    collections::{FxHashMap, FxHashSet},
+};
 use std::{borrow::Cow, collections::hash_map::Entry, sync::Arc};
 
 pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
@@ -53,9 +56,10 @@ struct ResidentImageTile {
 #[derive(Default)]
 struct InactiveTextureGroup {
     has_active: bool,
+    has_inactive: bool,
+    evict: bool,
     max_last_used_frame: u64,
     tile_bytes_sum: usize,
-    inactive_keys: Vec<ImageTileKey>,
 }
 
 pub(super) struct WindowImageAtlasCache {
@@ -63,6 +67,11 @@ pub(super) struct WindowImageAtlasCache {
     max_inactive_bytes: usize,
     resident_tiles: FxHashMap<ImageTileKey, ResidentImageTile>,
     live_images: FxHashMap<ImageId, std::sync::Weak<RenderImage>>,
+    // Reusable scratch buffers for frame eviction and image reaping.
+    texture_groups: FxHashMap<AtlasTextureId, InactiveTextureGroup>,
+    inactive_groups: Vec<(AtlasTextureId, u64, usize)>,
+    painted_set: FxHashSet<ImageTileKey>,
+    live_resident_ids: FxHashSet<ImageId>,
 }
 
 impl WindowImageAtlasCache {
@@ -72,6 +81,10 @@ impl WindowImageAtlasCache {
             max_inactive_bytes,
             resident_tiles: FxHashMap::default(),
             live_images: FxHashMap::default(),
+            texture_groups: FxHashMap::default(),
+            inactive_groups: Vec::new(),
+            painted_set: FxHashSet::default(),
+            live_resident_ids: FxHashSet::default(),
         }
     }
 
@@ -136,13 +149,25 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
         records: &FrameRecords,
     ) {
-        for frame_index in 0..data.frame_count() {
+        let frame_count = data.frame_count();
+        let use_set = frame_count > 1 || data.svg.is_some();
+        if use_set {
+            self.painted_set.clear();
+            self.painted_set.extend(rendered_painted.iter().copied());
+            records.collect_painted_image_set(&mut self.painted_set);
+        }
+        for frame_index in 0..frame_count {
             let params = RenderImageParams {
                 image_id: data.id,
                 frame_index,
             };
             let key = ImageTileKey::Frame(params);
-            if rendered_painted.contains(&key) || records.contains_painted_image(key) {
+            let is_painted = if use_set {
+                self.painted_set.contains(&key)
+            } else {
+                rendered_painted.contains(&key) || records.contains_painted_image(key)
+            };
+            if is_painted {
                 if let Some(tile) = self.resident_tiles.get_mut(&key) {
                     tile.drop_requested = true;
                 }
@@ -152,11 +177,12 @@ impl WindowImageAtlasCache {
             }
         }
         if data.svg.is_some() {
+            let painted_set = &self.painted_set;
             self.resident_tiles.retain(|key, tile| {
                 if !matches!(key, ImageTileKey::Svg(key) if key.image_id == data.id) {
                     return true;
                 }
-                if rendered_painted.contains(key) || records.contains_painted_image(*key) {
+                if painted_set.contains(key) {
                     tile.drop_requested = true;
                     return true;
                 }
@@ -202,22 +228,22 @@ impl WindowImageAtlasCache {
         });
 
         if has_inactive {
-            let mut texture_groups = FxHashMap::<AtlasTextureId, InactiveTextureGroup>::default();
-            for (key, tile) in &self.resident_tiles {
-                let group = texture_groups.entry(tile.texture_id).or_default();
+            self.texture_groups.clear();
+            for tile in self.resident_tiles.values() {
+                let group = self.texture_groups.entry(tile.texture_id).or_default();
                 if tile.last_used_frame == current_frame {
                     group.has_active = true;
                 } else {
+                    group.has_inactive = true;
                     group.max_last_used_frame = group.max_last_used_frame.max(tile.last_used_frame);
                     group.tile_bytes_sum = group.tile_bytes_sum.saturating_add(tile.bytes);
-                    group.inactive_keys.push(*key);
                 }
             }
 
             let mut total_inactive_bytes = 0usize;
-            let mut inactive_groups = Vec::new();
-            for (texture_id, group) in texture_groups {
-                if group.inactive_keys.is_empty() {
+            self.inactive_groups.clear();
+            for (&texture_id, group) in &self.texture_groups {
+                if !group.has_inactive {
                     continue;
                 }
                 let retained_bytes = if group.has_active {
@@ -229,25 +255,39 @@ impl WindowImageAtlasCache {
                     }
                 };
                 total_inactive_bytes = total_inactive_bytes.saturating_add(retained_bytes);
-                inactive_groups.push((
-                    group.max_last_used_frame,
-                    retained_bytes,
-                    group.inactive_keys,
-                ));
+                self.inactive_groups
+                    .push((texture_id, group.max_last_used_frame, retained_bytes));
             }
 
             if total_inactive_bytes > self.max_inactive_bytes {
-                inactive_groups.sort_unstable_by_key(|(last_used_frame, _, _)| *last_used_frame);
-                for (_, retained_bytes, keys) in inactive_groups {
+                self.inactive_groups
+                    .sort_unstable_by_key(|(_, last_used_frame, _)| *last_used_frame);
+                let mut any_evicted = false;
+                for &(texture_id, _, retained_bytes) in &self.inactive_groups {
                     if total_inactive_bytes <= self.max_inactive_bytes {
                         break;
                     }
-                    for key in keys {
-                        if let Some(tile) = self.resident_tiles.remove(&key) {
-                            sprite_atlas.remove(&AtlasKey::from(tile.params));
-                        }
+                    if let Some(group) = self.texture_groups.get_mut(&texture_id) {
+                        group.evict = true;
+                        any_evicted = true;
                     }
                     total_inactive_bytes = total_inactive_bytes.saturating_sub(retained_bytes);
+                }
+                if any_evicted {
+                    let texture_groups = &self.texture_groups;
+                    self.resident_tiles.retain(|_, tile| {
+                        if tile.last_used_frame == current_frame {
+                            return true;
+                        }
+                        if texture_groups
+                            .get(&tile.texture_id)
+                            .is_some_and(|group| group.evict)
+                        {
+                            sprite_atlas.remove(&AtlasKey::from(tile.params));
+                            return false;
+                        }
+                        true
+                    });
                 }
             }
         }
@@ -268,15 +308,16 @@ impl WindowImageAtlasCache {
         {
             return;
         }
+        self.painted_set.clear();
+        self.painted_set.extend(rendered_painted.iter().copied());
+        records.collect_painted_image_set(&mut self.painted_set);
         let live_images = &self.live_images;
+        let painted_set = &self.painted_set;
         self.resident_tiles.retain(|key, tile| {
             let image_dropped = live_images
                 .get(&key.image_id())
                 .is_some_and(|weak| weak.strong_count() == 0);
-            if !image_dropped
-                || rendered_painted.contains(key)
-                || records.contains_painted_image(*key)
-            {
+            if !image_dropped || painted_set.contains(key) {
                 return true;
             }
             sprite_atlas.remove(&AtlasKey::from(tile.params));
@@ -286,9 +327,20 @@ impl WindowImageAtlasCache {
     }
 
     fn prune_dead_live_images(&mut self) {
-        let resident_tiles = &self.resident_tiles;
+        if !self
+            .live_images
+            .values()
+            .any(|weak| weak.strong_count() == 0)
+        {
+            return;
+        }
+        self.live_resident_ids.clear();
+        for key in self.resident_tiles.keys() {
+            self.live_resident_ids.insert(key.image_id());
+        }
+        let live_resident_ids = &self.live_resident_ids;
         self.live_images.retain(|image_id, weak| {
-            weak.strong_count() > 0 || resident_tiles.keys().any(|key| key.image_id() == *image_id)
+            weak.strong_count() > 0 || live_resident_ids.contains(image_id)
         });
     }
 }

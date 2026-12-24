@@ -2407,6 +2407,7 @@ dependencies = [
  "gpui-macros",
  "gpui_platform_apple",
  "gpui_renderer_metal",
+ "gpui_renderer_wgpu",
  "gpui_scheduler",
  "gpui_util",
  "inventory",
@@ -2414,6 +2415,7 @@ dependencies = [
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
@@ -2904,6 +2906,7 @@ version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61b195dc605f81aa181bec9b3bd14e26cc71b903e4644f6af578ca9772c7a710"
 dependencies = [
+ "core_maths",
  "icu_collections",
  "icu_locale_fallback",
  "icu_provider",

@@ -57,6 +57,14 @@ pub trait Styled: Sized {
     gpui_macros::border_style_methods!();
     gpui_macros::box_shadow_style_methods!();
 
+    /// Keeps left and right as they are where windows are laid out from right to left, for what is
+    /// placed by where something was measured. What is within the element is laid out as before.
+    /// See [`crate::set_right_to_left`].
+    fn physical(mut self) -> Self {
+        self.style().physical = Some(true);
+        self
+    }
+
     /// Sets the display type of the element to `block`.
     /// [Docs](https://tailwindcss.com/docs/display)
     fn block(mut self) -> Self {

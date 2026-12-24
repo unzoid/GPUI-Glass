@@ -1,3 +1,4 @@
+use crate::scene::{PaintOperation, Primitive};
 use crate::text_system::LineLayoutIndex;
 use crate::window::frame_records::FrameRecordId;
 use crate::{
@@ -26,7 +27,67 @@ struct ViewCacheKey {
     opacity_bits: u32,
 }
 
+/// What an element painted, for [`Window::paint_again`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Painted(FrameRecordId);
+
 impl Window {
+    /// Prepaints an element so that what it paints with [`Self::paint_kept`] can be painted once more.
+    pub fn prepaint_kept<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> (Painted, R) {
+        self.invalidator.debug_assert_prepaint();
+        let (record, result) = self.record_prepaint(f);
+        (Painted(record), result)
+    }
+
+    /// Paints what was prepainted with [`Self::prepaint_kept`] in this frame.
+    pub fn paint_kept<R>(&mut self, painted: Painted, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_paint();
+        self.record_paint(painted.0, f)
+    }
+
+    /// Paints what an element painted in the frame before, at the same place and without anything
+    /// that can be clicked. The element does not have to be there any more. Returns whether that
+    /// was still known, which it is for one frame after the element was seen last.
+    pub fn paint_again(&mut self, painted: Painted) -> bool {
+        self.invalidator.debug_assert_paint();
+        if !self.rendered_frame.records.has_output(painted.0) {
+            return false;
+        }
+        let mut operations = std::mem::take(&mut self.rendered_frame.scratch_replay_ops);
+        operations.clear();
+        self.rendered_frame
+            .records
+            .copy_output(painted.0, &mut operations);
+        for operation in operations.drain(..) {
+            match operation {
+                // Such a view can only be at one place.
+                PaintOperation::Primitive(Primitive::NativeView(_)) => {}
+                PaintOperation::Primitive(primitive) => {
+                    self.rendered_frame.insert_primitive(primitive)
+                }
+                PaintOperation::AnimatedSprite(sprite, animation) => self
+                    .rendered_frame
+                    .insert_animated_sprite(sprite, animation),
+                PaintOperation::StartLayer | PaintOperation::FlatLayer(_) => {
+                    self.rendered_frame.push_layer()
+                }
+                PaintOperation::EndLayer => self.rendered_frame.pop_layer(),
+                PaintOperation::Child(()) => {}
+            }
+        }
+        self.rendered_frame.scratch_replay_ops = operations;
+        true
+    }
+
+    /// Paints as if no element around this one were see-through, for a picture that fades as a whole.
+    pub fn with_full_opacity<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_paint();
+        let opacity = std::mem::replace(&mut self.element_opacity, 1.0);
+        let result = f(self);
+        self.element_opacity = opacity;
+        result
+    }
+
     #[inline(never)]
     pub(crate) fn prepaint_view(
         &mut self,

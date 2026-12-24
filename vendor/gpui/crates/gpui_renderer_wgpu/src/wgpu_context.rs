@@ -452,7 +452,13 @@ impl WgpuContext {
         let base_limits = if Self::requires_texture_instance_data(adapter) {
             wgpu::Limits::downlevel_webgl2_defaults()
         } else {
-            wgpu::Limits::downlevel_defaults()
+            // Render passes such as glass read more tables than GPUI's own shaders do.
+            let available = adapter.limits();
+            let mut limits = wgpu::Limits::downlevel_defaults();
+            limits.max_storage_buffers_per_shader_stage = limits
+                .max_storage_buffers_per_shader_stage
+                .max(available.max_storage_buffers_per_shader_stage.min(8));
+            limits
         };
         let required_limits = base_limits
             .using_resolution(adapter.limits())
@@ -481,7 +487,12 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
-        Self::instance_with_backends(display, wgpu::Backends::VULKAN | wgpu::Backends::GL)
+        let backends = if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN | wgpu::Backends::GL
+        };
+        Self::instance_with_backends(display, backends)
     }
 
     #[cfg(not(target_family = "wasm"))]

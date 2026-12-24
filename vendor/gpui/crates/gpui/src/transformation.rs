@@ -260,6 +260,9 @@ pub enum Easing {
     /// Unlike the other easings it ends where it started, so the value
     /// reaches `to` at the first beat and is back at `from` by the end.
     Heartbeat,
+    /// The mean of a constant rate and CSS's `ease-in-out`. Over whole turns it
+    /// speeds up and slows down without ever stopping.
+    Surge,
 }
 
 impl Easing {
@@ -270,8 +273,21 @@ impl Easing {
             Easing::EaseInOut => ease_in_out(delta),
             Easing::EaseOutQuint => ease_out_quint()(delta),
             Easing::Heartbeat => heartbeat(delta),
+            Easing::Surge => (delta + css_ease_in_out(delta)) / 2.0,
         }
     }
+}
+
+/// `cubic-bezier(0.42, 0, 0.58, 1)`.
+fn css_ease_in_out(delta: f32) -> f32 {
+    let mut at = delta;
+    for _ in 0..6 {
+        let rest = 1.0 - at;
+        let x = 3.0 * rest * at * (0.42 * rest + 0.58 * at) + at * at * at;
+        let slope = 1.26 * rest * rest + 0.96 * rest * at + 1.26 * at * at;
+        at = (at - (x - delta) / slope).clamp(0.0, 1.0);
+    }
+    at * at * (3.0 - 2.0 * at)
 }
 
 /// A [`Transformation`] that repeatedly moves from one pose to another over a
@@ -289,6 +305,7 @@ pub struct TimedTransformation {
     rotation_easing: Easing,
     alpha_easing: Easing,
     alternate: bool,
+    essential: bool,
     min_frame_interval: Option<Duration>,
 }
 
@@ -305,6 +322,7 @@ impl TimedTransformation {
             rotation_easing: Easing::Linear,
             alpha_easing: Easing::Linear,
             alternate: false,
+            essential: false,
             min_frame_interval: None,
         }
     }
@@ -375,6 +393,17 @@ impl TimedTransformation {
     pub fn alternate(mut self) -> Self {
         self.alternate = true;
         self
+    }
+
+    /// Keep moving with reduced motion, for what says nothing while it stands
+    /// still, such as a spinner.
+    pub fn essential(mut self) -> Self {
+        self.essential = true;
+        self
+    }
+
+    pub(crate) fn is_essential(&self) -> bool {
+        self.essential
     }
 
     /// Present at most `max_fps` frames per second while nothing but timed

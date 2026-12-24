@@ -213,7 +213,7 @@ impl Scene {
     /// the layer is inserted in parts: what was painted before each of them,
     /// the primitive itself, and what was painted after.
     fn insert_layer_in_parts(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
-        let mut part = Vec::new();
+        let mut part: SmallVec<[&Primitive; 8]> = SmallVec::new();
         for index in layer.primitives.into_iter().flatten() {
             let primitive = &layer_primitives[index];
             if primitive.kind().keeps_paint_order() {
@@ -285,9 +285,48 @@ impl Scene {
             let order = self
                 .primitive_bounds
                 .insert(clipped_bounds, kind, kind.max_shared_kind());
-            self.push_primitive(&primitive, order);
+            match primitive {
+                Cow::Owned(primitive) => self.push_primitive_owned(primitive, order),
+                Cow::Borrowed(primitive) => self.push_primitive(primitive, order),
+            }
         }
         true
+    }
+
+    #[inline]
+    fn push_primitive_owned(&mut self, primitive: Primitive, order: DrawOrder) {
+        match primitive {
+            Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
+            Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
+            Primitive::Path(mut path) => {
+                path.order = order;
+                self.paths.push(path);
+            }
+            Primitive::Underline(underline) => {
+                self.underlines.push(Underline { order, ..underline })
+            }
+            Primitive::MonochromeSprite(sprite) => self
+                .monochrome_sprites
+                .push(MonochromeSprite { order, ..sprite }),
+            Primitive::SubpixelSprite(sprite) => self
+                .subpixel_sprites
+                .push(SubpixelSprite { order, ..sprite }),
+            Primitive::PolychromeSprite(sprite) => self
+                .polychrome_sprites
+                .push(PolychromeSprite { order, ..sprite }),
+            Primitive::Surface(mut surface) => {
+                surface.order = order;
+                self.surfaces.push(surface);
+            }
+            Primitive::RenderPass(mut render_pass) => {
+                render_pass.order = order;
+                self.render_passes.push(render_pass);
+            }
+            Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
+                order,
+                ..native_view
+            }),
+        }
     }
 
     #[inline]
@@ -795,7 +834,7 @@ impl<'a> Iterator for BatchIterator<'a> {
     type Item = PrimitiveBatch;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut orders_and_kinds = [
+        let orders_and_kinds = [
             (
                 self.shadows_iter.peek().map(|s| s.order),
                 PrimitiveKind::Shadow,
@@ -836,14 +875,23 @@ impl<'a> Iterator for BatchIterator<'a> {
                 PrimitiveKind::NativeView,
             ),
         ];
-        orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
-
-        let first = orders_and_kinds[0];
-        let second = orders_and_kinds[1];
-        let (batch_kind, max_order_and_kind) = if first.0.is_some() {
-            (first.1, (second.0.unwrap_or(u32::MAX), second.1))
-        } else {
-            return None;
+        let mut first: Option<(u32, PrimitiveKind)> = None;
+        let mut second: Option<(u32, PrimitiveKind)> = None;
+        for (order, kind) in orders_and_kinds {
+            let Some(order) = order else {
+                continue;
+            };
+            let entry = (order, kind);
+            if first.is_none_or(|f| entry < f) {
+                second = first;
+                first = Some(entry);
+            } else if second.is_none_or(|s| entry < s) {
+                second = Some(entry);
+            }
+        }
+        let (batch_kind, max_order_and_kind) = match first {
+            Some(first) => (first.1, second.unwrap_or((u32::MAX, PrimitiveKind::Shadow))),
+            None => return None,
         };
 
         match batch_kind {
@@ -1219,6 +1267,17 @@ impl SpriteAnimation {
             sprite_index: usize::MAX,
         }
     }
+
+    /// Turns about the middle of where the sprite was put between the pixels,
+    /// so that it doesn't wobble.
+    pub(crate) fn centered_in(mut self, bounds: Bounds<ScaledPixels>) -> Self {
+        let center = bounds.center();
+        self.center = crate::point(
+            Pixels(center.x.0 / self.scale_factor),
+            Pixels(center.y.0 / self.scale_factor),
+        );
+        self
+    }
 }
 
 impl From<MonochromeSprite> for Primitive {
@@ -1287,13 +1346,24 @@ impl From<PaintSurface> for Primitive {
 /// The renderer calls it between the primitives painted before it and the ones
 /// painted after it, so it can read what is beneath it, as a blur or a glass
 /// effect has to. Paint one with [`crate::Window::paint_render_pass`].
-pub trait RenderPass {
+pub trait RenderPass: std::any::Any {
     /// Draws into the window's frame. `context` is the type the renderer in use
     /// hands out, such as `gpui_renderer_d3d11::D3D11RenderPassContext`.
     ///
     /// The renderer may present a scene again without the window being drawn
     /// again, so this can run any number of times for one paint.
     fn draw(&self, context: &mut dyn Any) -> anyhow::Result<()>;
+
+    /// Draws the pass, and as many of `next` as it can draw at the same time.
+    /// Returns how many of them that were.
+    ///
+    /// `next` holds the passes that run right after this one, with nothing drawn
+    /// in between. The result has to be the same as when each draws by itself.
+    fn draw_with(&self, next: &[&dyn RenderPass], context: &mut dyn Any) -> anyhow::Result<usize> {
+        let _ = next;
+        self.draw(context)?;
+        Ok(0)
+    }
 }
 
 /// Where a [`RenderPass`] runs in the scene.
