@@ -25,6 +25,16 @@ pub enum CompositingMode {
     DestinationIn,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShadowPlacement {
+    #[default]
+    Below,
+    /// Leaves out what the layer itself covers.
+    Around,
+    /// Falls from the layer's edge onto the layer.
+    Inside,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shadow {
     pub color: Color,
@@ -32,13 +42,18 @@ pub struct Shadow {
     /// The Gaussian's standard deviation, in points.
     pub radius: f64,
     pub offset: Point,
-    /// Leaves out what the layer itself covers.
-    pub punches_out: bool,
+    pub placement: ShadowPlacement,
 }
 
 impl Default for Shadow {
     fn default() -> Self {
-        Self { color: Color::BLACK, opacity: 0.0, radius: 3.0, offset: point(0.0, 0.0), punches_out: false }
+        Self {
+            color: Color::BLACK,
+            opacity: 0.0,
+            radius: 3.0,
+            offset: point(0.0, 0.0),
+            placement: ShadowPlacement::Below,
+        }
     }
 }
 
@@ -53,6 +68,13 @@ impl fmt::Debug for ImageData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "ImageData({}x{})", self.width, self.height)
     }
+}
+
+/// What GPUI painted during [`crate::capture`], for layers to show.
+#[derive(Debug, Default)]
+pub struct Capture {
+    /// In pixels.
+    pub(crate) size: Cell<[u32; 2]>,
 }
 
 /// One glyph, placed by its baseline origin in the layer's points.
@@ -70,20 +92,17 @@ pub enum Contents {
     #[default]
     None,
     /// Stretched over the bounds. With a tint only the image's alpha is used.
-    Image {
-        data: Rc<ImageData>,
-        tint: Option<Color>,
-    },
+    Image { data: Rc<ImageData>, tint: Option<Color> },
+    /// Stretched over the bounds.
+    Capture(Rc<Capture>),
     Text {
         glyphs: Rc<[Glyph]>,
         color: Color,
+        /// While the text is scaled or turned, its glyphs are drawn this many times finer than the display.
+        fineness: u8,
     },
     /// From the first colour at `start` to the second at `end`, both in parts of the bounds.
-    Gradient {
-        colors: [Color; 2],
-        start: Point,
-        end: Point,
-    },
+    Gradient { colors: [Color; 2], start: Point, end: Point },
 }
 
 /// What a shape field is drawn as.
@@ -336,6 +355,10 @@ impl Layer {
         self.0.sublayers.borrow().clone()
     }
 
+    pub(crate) fn with_sublayers<R>(&self, f: impl FnOnce(&[Layer]) -> R) -> R {
+        f(&self.0.sublayers.borrow())
+    }
+
     pub(crate) fn has_sublayers(&self) -> bool {
         !self.0.sublayers.borrow().is_empty()
     }
@@ -366,6 +389,14 @@ impl Layer {
         self.0.mask.borrow().clone()
     }
 
+    pub(crate) fn has_mask(&self) -> bool {
+        self.0.mask.borrow().is_some()
+    }
+
+    pub(crate) fn with_mask<R>(&self, f: impl FnOnce(Option<&Layer>) -> R) -> R {
+        f(self.0.mask.borrow().as_ref())
+    }
+
     /// The mask's alpha fades the layer. It is placed in the layer's own points.
     pub fn set_mask(&self, mask: Option<Layer>) {
         if *self.0.mask.borrow() != mask {
@@ -378,6 +409,14 @@ impl Layer {
         self.0.contents.borrow().clone()
     }
 
+    pub(crate) fn has_contents(&self) -> bool {
+        !matches!(*self.0.contents.borrow(), Contents::None)
+    }
+
+    pub(crate) fn with_contents<R>(&self, f: impl FnOnce(&Contents) -> R) -> R {
+        f(&self.0.contents.borrow())
+    }
+
     pub fn set_contents(&self, contents: Contents) {
         *self.0.contents.borrow_mut() = contents;
         changed();
@@ -385,6 +424,14 @@ impl Layer {
 
     pub fn filters(&self) -> Vec<Filter> {
         self.0.filters.borrow().clone()
+    }
+
+    pub(crate) fn has_filters(&self) -> bool {
+        !self.0.filters.borrow().is_empty()
+    }
+
+    pub(crate) fn with_filters<R>(&self, f: impl FnOnce(&[Filter]) -> R) -> R {
+        f(&self.0.filters.borrow())
     }
 
     pub fn set_filters(&self, filters: Vec<Filter>) {

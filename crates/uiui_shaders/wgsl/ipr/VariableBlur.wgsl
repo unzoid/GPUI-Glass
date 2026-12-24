@@ -125,6 +125,27 @@ fn variableBlurMirrorCopyKernel(@builtin(global_invocation_id) gid: vec3u) {
     let unitTexelStep = all(abs(texelExtent - frameExtent) < vec2f(1e-3)) &&
         all(abs(texelOrigin - round(texelOrigin)) < vec2f(1e-3));
     let base = 2.0 * vec2f(gid.xy);
+    if (unitTexelStep && all(base - vec2f(4.0) - u.origin >= u.clampMin) && all(base + vec2f(5.0) - u.origin <= u.clampMax)) {
+        let uvScale = (u.input.atlasRect.zw - u.input.atlasRect.xy) / frameExtent;
+        let centreUV = mix(u.input.atlasRect.xy, u.input.atlasRect.zw, inputLocal(u.input, base + vec2f(1.0) - u.origin));
+        let stepX = vec2f(2.0 * uvScale.x, 0.0);
+        let stepY = vec2f(0.0, 2.0 * uvScale.y);
+        let centre = textureSampleLevel(chainInput, chainSampler, centreUV, 0.0);
+        let axisSum = textureSampleLevel(chainInput, chainSampler, centreUV - stepX, 0.0) +
+            textureSampleLevel(chainInput, chainSampler, centreUV + stepX, 0.0) +
+            textureSampleLevel(chainInput, chainSampler, centreUV - stepY, 0.0) +
+            textureSampleLevel(chainInput, chainSampler, centreUV + stepY, 0.0);
+        let diagonalSum = textureSampleLevel(chainInput, chainSampler, centreUV - stepX - stepY, 0.0) +
+            textureSampleLevel(chainInput, chainSampler, centreUV - stepX + stepY, 0.0) +
+            textureSampleLevel(chainInput, chainSampler, centreUV + stepX - stepY, 0.0) +
+            textureSampleLevel(chainInput, chainSampler, centreUV + stepX + stepY, 0.0);
+        let farSum = textureSampleLevel(chainInput, chainSampler, centreUV - 2.0 * stepX, 0.0) +
+            textureSampleLevel(chainInput, chainSampler, centreUV + 2.0 * stepX, 0.0) +
+            textureSampleLevel(chainInput, chainSampler, centreUV - 2.0 * stepY, 0.0) +
+            textureSampleLevel(chainInput, chainSampler, centreUV + 2.0 * stepY, 0.0);
+        textureStore(chainLevel, gid.xy, combineDiamondRings(centre, axisSum, diagonalSum, farSum));
+        return;
+    }
     let centre = sampleMirroredBox2x2(base, size, unitTexelStep);
     let axisSum = sampleMirroredBox2x2(base + vec2f(-2.0, 0.0), size, unitTexelStep) +
         sampleMirroredBox2x2(base + vec2f(2.0, 0.0), size, unitTexelStep) +

@@ -18,6 +18,28 @@ pub struct Program {
     pub stage: Stage,
     /// Direct3D 11 bytecode, shader model 5.0. Empty when built for another system.
     pub dxbc: &'static [u8],
+    #[cfg(wgsl)]
+    pub wgsl: Wgsl,
+}
+
+/// Where a program is in [`MODULES`], and what it needs.
+#[cfg(wgsl)]
+pub struct Wgsl {
+    pub module: usize,
+    pub entry: &'static str,
+    pub constants: &'static [(&'static str, f64)],
+    /// Everything it uses, by its number. All of it is in group 0.
+    pub bindings: &'static [(u32, Binding)],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Binding {
+    Texture,
+    Sampler,
+    /// Read only.
+    Buffer,
+    /// A level of a texture with [`Stage::Compute`].
+    Written,
 }
 
 include!(concat!(env!("OUT_DIR"), "/programs.rs"));

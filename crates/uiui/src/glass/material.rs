@@ -3,7 +3,7 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 use uiui_render::color::{Color, ColorMatrix, rgba};
 use uiui_render::geometry::{Size, point};
-use uiui_render::glass::{GlassInputs, Transfer};
+use uiui_render::glass::{ForegroundInputs, GlassInputs, Transfer};
 use uiui_render::layer::Highlight;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -19,6 +19,8 @@ pub enum GlassVariant {
     Regular,
     /// Hardly blurred, for glass over photos and video.
     Clear,
+    /// Regular and dark. White on it can be read over a snowy field too, for controls over a film.
+    Film,
     /// The lifted lens of a slider or a switch.
     Slider,
     /// The lifted lens over the segments of a control.
@@ -64,6 +66,28 @@ macro_rules! material {
                     shadow_color: from.shadow_color.mix(to.shadow_color, progress),
                     capture_scale: to.capture_scale,
                 }
+            }
+
+            /// Clamps opacity fields at zero while letting radii and amounts follow spring undershoot.
+            pub fn clamped_opacities(mut self) -> Self {
+                for opacity in [
+                    &mut self.outer_refraction_opacity,
+                    &mut self.blur_opacity_0,
+                    &mut self.blur_opacity_1,
+                    &mut self.blur_opacity_2,
+                    &mut self.blur_opacity_3,
+                    &mut self.fill_darken_opacity,
+                    &mut self.fill_lighten_opacity,
+                    &mut self.fill_normal_opacity,
+                    &mut self.face_fill_opacity,
+                    &mut self.face_opacity,
+                    &mut self.bleed_opacity,
+                    &mut self.ring_opacity,
+                    &mut self.shadow_opacity,
+                ] {
+                    *opacity = opacity.max(0.0);
+                }
+                self
             }
         }
     };
@@ -128,6 +152,9 @@ material! {
     content_lensing_height = 0.0,
 }
 
+/// White has a contrast of about 4.5 to 1 on glass that is no brighter than this, even over snow.
+const FILM_MAX_LUMINANCE: f64 = 0.3;
+
 fn lerp(from: f64, to: f64, t: f64) -> f64 {
     from * (1.0 - t) + to * t
 }
@@ -146,15 +173,17 @@ impl GlassMaterial {
         match variant {
             GlassVariant::Regular => Self::regular(side, dark).lit_by_pixel(scale),
             GlassVariant::Clear => Self::clear(side).lit_by_pixel(scale),
-            GlassVariant::Slider => Self::lens(side, false, dark, None, scale),
-            GlassVariant::Control => Self::lens(side, true, dark, None, scale),
+            GlassVariant::Film => {
+                Self { face_max_luminance: FILM_MAX_LUMINANCE, ..Self::regular(side, true) }.lit_by_pixel(scale)
+            }
+            GlassVariant::Slider => Self::lens(side, false, dark, None),
+            GlassVariant::Control => Self::lens(side, true, dark, None),
         }
     }
 
     /// The lens of a tinted control, whose shadow takes on the tint.
-    pub fn tinted_lens(size: Size, appearance: Appearance, tint: Color, scale: f64) -> Self {
-        let scale = if scale > 0.0 { scale } else { 1.0 };
-        Self::lens(size.shorter_side().max(0.0), false, appearance == Appearance::Dark, Some(tint), scale)
+    pub fn tinted_lens(size: Size, appearance: Appearance, tint: Color) -> Self {
+        Self::lens(size.shorter_side().max(0.0), false, appearance == Appearance::Dark, Some(tint))
     }
 
     /// Glass that changes nothing: what a lens is made of before it lifts.
@@ -258,7 +287,7 @@ impl GlassMaterial {
         }
     }
 
-    fn lens(side: f64, control: bool, dark: bool, tint: Option<Color>, scale: f64) -> Self {
+    fn lens(side: f64, control: bool, dark: bool, tint: Option<Color>) -> Self {
         let by = |slider: f64, on_control: f64| if control { on_control } else { slider };
         Self {
             capture_scale: CaptureScale::Fixed(1.0),
@@ -282,7 +311,8 @@ impl GlassMaterial {
             light_amount: 0.5,
             light_height: 1.0,
             light_spread: 2.0 * PI / 3.0,
-            light_offset: -2.0 / scale,
+            // Two pixels of a display with three per point. UiUi keeps to that on every display.
+            light_offset: -2.0 / 3.0,
             highlight_spread: highlight_spread(side),
             aberration_amount: by(0.0, side / 19.0),
             aberration_offset: side / 1.8,
@@ -351,6 +381,20 @@ impl GlassMaterial {
             light_amount: self.light_amount,
             light_offset: self.light_offset,
             light_color_bias: self.light_color_bias,
+        }
+    }
+
+    pub(crate) fn foreground(&self) -> ForegroundInputs {
+        ForegroundInputs {
+            refraction_amount: 0.0,
+            refraction_height: self.foreground_refraction_height,
+            refraction_offset: self.foreground_refraction_offset,
+            aberration_amount: self.aberration_amount,
+            aberration_height: self.aberration_height,
+            aberration_offset: self.aberration_offset,
+            aberration_angle: self.aberration_angle,
+            edge_distances: [self.foreground_edge_start, 0.0],
+            edge_opacities: [1.0, self.foreground_edge_opacity_end],
         }
     }
 
@@ -436,6 +480,14 @@ mod tests {
         let glass = |side: f64| GlassMaterial::resolve(GlassVariant::Regular, size(side, side), Appearance::Light, 1.0);
         assert_eq!(glass(44.0).backdrop_scale(1.0), 0.5);
         assert_eq!(glass(200.0).backdrop_scale(1.0), 0.25);
+    }
+
+    #[test]
+    fn white_can_be_read_on_glass_over_snow() {
+        for side in [36.0, 56.0, 400.0] {
+            let glass = GlassMaterial::resolve(GlassVariant::Film, size(side, side), Appearance::Dark, 1.0);
+            assert!(glass.face_max_luminance <= FILM_MAX_LUMINANCE, "{}", glass.face_max_luminance);
+        }
     }
 
     #[test]

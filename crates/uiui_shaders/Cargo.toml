@@ -1,6 +1,6 @@
 [package]
 name = "uiui_shaders"
-description = "UiUi's shaders, compiled for Direct3D 11 at build time"
+description = "UiUi's shaders, compiled for Direct3D 11 at build time or handed to wgpu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,10 @@ publish.workspace = true
 
 [lib]
 doctest = false
+
+[features]
+# Has the WGSL on Windows too. Elsewhere it is always there.
+wgsl = []
 
 [build-dependencies]
 find-msvc-tools = "0.1"

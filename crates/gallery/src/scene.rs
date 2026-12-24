@@ -1,8 +1,9 @@
 //! Glass over moving content.
 
+use crate::title_bar;
 use gpui::{Context, IntoElement, Render, Window, canvas, div, fill, prelude::*, px, rgb};
 use std::time::Instant;
-use uiui::geometry::{Rect, point, rect};
+use uiui::geometry::{Affine, Rect, point, rect};
 use uiui::glass::{Appearance, GlassGroup, GlassMaterial, GlassShape, GlassVariant};
 use uiui::layer::Layer;
 
@@ -18,22 +19,16 @@ const PANES: &[(GlassVariant, Rect, f64)] = &[
 ];
 
 pub struct GlassScene {
-    appearance: Appearance,
     root: Layer,
     panes: Vec<GlassGroup>,
     /// Two shapes that swing through each other.
     drops: GlassGroup,
+    /// Without it the scene stays at one moment.
     started: Option<Instant>,
-    counting: Option<(Instant, u64, Vec<f32>)>,
 }
 
 impl GlassScene {
-    pub fn new(appearance: Appearance) -> Self {
-        Self { started: Some(Instant::now()), ..Self::still(appearance) }
-    }
-
-    /// The scene at one moment, always the same.
-    pub fn still(appearance: Appearance) -> Self {
+    pub fn new(moves: bool) -> Self {
         let root = Layer::new();
         let panes: Vec<_> = PANES.iter().map(|_| GlassGroup::new(1.0)).collect();
         let drops = GlassGroup::new(1.0);
@@ -44,27 +39,11 @@ impl GlassScene {
             group.set_shapes([GlassShape::new(*frame, *radius)]);
         }
         drops.set_smoothness(30.0);
-        Self { appearance, root, panes, drops, started: None, counting: None }
-    }
-
-    pub fn start_counting(&mut self) {
-        self.counting = Some((Instant::now(), 0, Vec::new()));
-    }
-
-    pub fn counted(&mut self) -> String {
-        let Some((since, frames, mut spent)) = self.counting.take() else { return String::new() };
-        spent.sort_by(f32::total_cmp);
-        let at = |part: f32| spent.get(((spent.len().max(1) - 1) as f32 * part) as usize).copied().unwrap_or(0.0);
-        format!(
-            "{:.1} frames per second, building the layers takes {:.3} ms (median), {:.3} ms (99%)",
-            frames as f64 / since.elapsed().as_secs_f64(),
-            at(0.5),
-            at(0.99)
-        )
+        Self { root, panes, drops, started: moves.then(Instant::now) }
     }
 }
 
-fn background(bounds: gpui::Bounds<gpui::Pixels>, time: f32, dark: bool, window: &mut Window) {
+pub fn background(bounds: gpui::Bounds<gpui::Pixels>, time: f32, dark: bool, window: &mut Window) {
     window.paint_quad(fill(bounds, rgb(if dark { 0x101014 } else { 0xf4f4f0 })));
     let colors = [0x3a86ff, 0xffbe0b, 0xfb5607, 0x8338ec, 0x06d6a0, 0xff006e];
     let (tile, gap) = (px(148.0), px(12.0));
@@ -90,6 +69,7 @@ fn background(bounds: gpui::Bounds<gpui::Pixels>, time: f32, dark: bool, window:
 
 impl Render for GlassScene {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let appearance = super::appearance(cx);
         let time = self.started.map_or(0.35, |started| started.elapsed().as_secs_f32());
         if self.started.is_some() {
             window.request_animation_frame();
@@ -97,38 +77,28 @@ impl Render for GlassScene {
         let scale = f64::from(window.scale_factor());
         for (group, (variant, frame, _)) in self.panes.iter().zip(PANES) {
             group.set_display_scale(scale);
-            group.set_material(GlassMaterial::resolve(*variant, frame.size, self.appearance, scale));
+            group.set_material(GlassMaterial::resolve(*variant, frame.size, appearance, scale));
         }
         let swing = 90.0 * f64::from((time * 1.3).cos());
         let drop = |x: f64| GlassShape::capsule(rect(x - 45.0, 460.0, 90.0, 90.0));
         self.drops.set_shapes([drop(300.0 - swing), drop(300.0 + swing)]);
         self.drops.set_display_scale(scale);
-        self.drops.set_material(GlassMaterial::resolve(
-            GlassVariant::Regular,
-            drop(0.0).rect.size,
-            self.appearance,
-            scale,
-        ));
-        self.root.set_position(point(0.0, 0.0));
+        self.drops.set_material(GlassMaterial::resolve(GlassVariant::Regular, drop(0.0).rect.size, appearance, scale));
+        let viewport = window.viewport_size();
+        let (width, height) = (f64::from(f32::from(viewport.width)), f64::from(f32::from(viewport.height)));
+        let top = f64::from(title_bar::HEIGHT);
+        let fit = (width / 1100.0).min((height - top) / 760.0).max(0.01);
+        self.root.set_transform(Affine::scale(fit, fit));
+        self.root.set_position(point((width - fit * 1100.0) / 2.0, top));
 
-        let dark = self.appearance == Appearance::Dark;
+        let dark = appearance == Appearance::Dark;
         let root = self.root.clone();
-        let this = cx.entity().downgrade();
         div().size_full().child(
             canvas(
                 |_, _, _| {},
-                move |bounds, (), window, cx| {
+                move |bounds, (), window, _| {
                     background(bounds, time, dark, window);
-                    let begun = Instant::now();
-                    uiui::paint(&root, bounds, window);
-                    let spent = begun.elapsed().as_secs_f32() * 1000.0;
-                    this.update(cx, |scene, _| {
-                        if let Some((_, frames, times)) = &mut scene.counting {
-                            *frames += 1;
-                            times.push(spent);
-                        }
-                    })
-                    .ok();
+                    uiui::paint(&root, bounds.origin, bounds, window);
                 },
             )
             .size_full(),

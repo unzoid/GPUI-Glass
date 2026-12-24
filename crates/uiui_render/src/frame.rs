@@ -1,17 +1,19 @@
 //! Walks a layer tree and writes down the draws that show it. Everything is measured in the window's
 //! physical pixels, whatever surface a draw goes to.
 
+use crate::Below;
+use crate::color::Color;
 use crate::color::ColorMatrix;
-use crate::field::{ElementRow, Field, FieldInput, HighlightInput, circular_blend, linear};
+use crate::field::{CORNER_REACH, ElementRow, Field, FieldInput, HighlightInput, circular_blend, linear};
 use crate::filter::Filter;
 use crate::geometry::{Affine, CornerRadii, Point, Rect, Size, point, rect};
 use crate::glass::{
-    BlurRadii, ChainLayout, GlassDraw, GlassExtension, GlassInputs, GlassUniforms, ShapeSpace, SourceSpace,
-    chain_layout, pack, place_element,
+    BlurRadii, ChainLayout, ForegroundInputs, ForegroundUniforms, GlassDraw, GlassExtension, GlassInputs,
+    GlassUniforms, ShapeSpace, SourceSpace, chain_layout, pack, pack_foreground, place_element, place_lit_element,
 };
 use crate::layer::{
-    BackdropLayer, CompositingMode, Contents, CornerCurve, Glyph, Highlight, ImageData, Layer, LayerRole, PortalLayer,
-    SdfEffect, SdfLayer,
+    BackdropLayer, Capture, CompositingMode, Contents, CornerCurve, Glyph, Highlight, ImageData, Layer, LayerRole,
+    PortalLayer, SdfEffect, SdfLayer, ShadowPlacement,
 };
 use std::rc::Rc;
 use uiui_shaders::{self as shaders, Program};
@@ -90,6 +92,24 @@ impl Area {
         [self.left as f32, self.top as f32]
     }
 
+    /// The middle of `self` that lies in `inside`, and what is left around it. Nothing when the middle is
+    /// too small to be worth draws of its own.
+    fn split(self, inside: Self) -> Option<(Self, [Self; 4])> {
+        const WORTH: u32 = 40_000;
+        let middle = self.intersection(inside);
+        if middle.is_empty() || middle.width() * middle.height() < WORTH {
+            return None;
+        }
+        let rows = Self { top: middle.top, bottom: middle.bottom, ..self };
+        let around = [
+            Self { bottom: middle.top, ..self },
+            Self { right: middle.left, ..rows },
+            Self { left: middle.right, ..rows },
+            Self { top: middle.bottom, ..self },
+        ];
+        Some((middle, around))
+    }
+
     /// The same pixels counted from `self`'s corner.
     fn own_edges(self) -> [f32; 4] {
         [0.0, 0.0, self.width() as f32, self.height() as f32]
@@ -108,13 +128,12 @@ unsafe impl Words for HighlightInput {}
 unsafe impl Words for GlassUniforms {}
 unsafe impl Words for GlassExtension {}
 unsafe impl Words for GlassDraw {}
+unsafe impl Words for ForegroundUniforms {}
 unsafe impl Words for SurfaceInput {}
 unsafe impl Words for DownsampleInput {}
 unsafe impl Words for MirrorInput {}
-unsafe impl Words for BlurInput {}
 unsafe impl Words for DisplacementInput {}
 unsafe impl Words for ColorMatrixInput {}
-unsafe impl Words for OpacityPairInput {}
 unsafe impl<const N: usize> Words for [f32; N] {}
 unsafe impl<const N: usize> Words for [u32; N] {}
 
@@ -140,9 +159,10 @@ pub(crate) struct ShapeInstance {
     continuous: u32,
     first_clip: u32,
     clip_count: u32,
+    part: [f32; 4],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ShapeKind {
     Fill = 0,
     Shadow = 1,
@@ -151,6 +171,7 @@ enum ShapeKind {
     Gradient = 4,
     Template = 5,
     Emoji = 6,
+    InnerShadow = 7,
 }
 
 /// A row of `Clip.wgsl`'s table.
@@ -223,22 +244,6 @@ struct MirrorInput {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-struct BlurInput {
-    mask: Region,
-    fill_mask: Region,
-    input_min: [f32; 2],
-    input_max: [f32; 2],
-    chain_origin: [f32; 2],
-    chain_size: [f32; 2],
-    tap: [f32; 2],
-    drawable_size: [f32; 2],
-    radius: f32,
-    fill: [f32; 4],
-    switches: [u32; 5],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
 struct DisplacementInput {
     input: Region,
     map: Region,
@@ -253,14 +258,6 @@ struct ColorMatrixInput {
     columns: [[f32; 4]; 5],
     color: [f32; 4],
     operation: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct OpacityPairInput {
-    input: Region,
-    amount: f32,
-    transparent_amount: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -290,6 +287,8 @@ pub(crate) const WINDOW: SurfaceId = 0;
 pub(crate) enum Blend {
     Replace,
     Mode(CompositingMode),
+    /// Below what is there.
+    Under,
 }
 
 #[derive(Clone, Debug)]
@@ -297,6 +296,7 @@ pub(crate) enum Texture {
     None,
     Atlas(gpui::AtlasTextureId),
     Image(Rc<ImageData>),
+    Capture(Rc<Capture>),
 }
 
 impl Texture {
@@ -304,8 +304,44 @@ impl Texture {
         match (self, other) {
             (Self::Atlas(a), Self::Atlas(b)) => a == b,
             (Self::Image(a), Self::Image(b)) => Rc::ptr_eq(a, b),
+            (Self::Capture(a), Self::Capture(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
+    }
+}
+
+/// Small inline list with no heap allocation for shader bindings per quad.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InlineList<T: Copy + Default, const N: usize> {
+    items: [T; N],
+    len: u8,
+}
+
+impl<T: Copy + Default, const N: usize> Default for InlineList<T, N> {
+    fn default() -> Self {
+        Self { items: [T::default(); N], len: 0 }
+    }
+}
+
+impl<T: Copy + Default, const N: usize> InlineList<T, N> {
+    pub fn push(&mut self, value: T) {
+        self.items[self.len as usize] = value;
+        self.len += 1;
+    }
+
+    pub fn from_iter(iter: impl IntoIterator<Item = T>) -> Self {
+        let mut list = Self::default();
+        for item in iter {
+            list.push(item);
+        }
+        list
+    }
+}
+
+impl<T: Copy + Default, const N: usize> std::ops::Deref for InlineList<T, N> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.items[..self.len as usize]
     }
 }
 
@@ -316,8 +352,10 @@ pub(crate) struct Quad {
     /// The slot of the [`SurfaceInput`] that places the quad.
     pub place: u32,
     /// Registers of the pixel shader and what they hold.
-    pub textures: Vec<(u32, SurfaceId)>,
-    pub slots: Vec<(u32, u32)>,
+    pub textures: InlineList<(u32, SurfaceId), 2>,
+    pub slots: InlineList<(u32, u32), 3>,
+    /// The pixels it covers.
+    pub area: Area,
 }
 
 pub(crate) enum Command {
@@ -327,12 +365,23 @@ pub(crate) enum Command {
         from: Area,
         to: SurfaceId,
     },
+    /// Puts what [`Frame::below`] shows at `area` under what a surface holds.
+    Below {
+        to: SurfaceId,
+        // Only a film on Windows is below the window.
+        #[cfg_attr(not(windows), allow(dead_code))]
+        place: u32,
+    },
     Shapes {
         target: SurfaceId,
         first: u32,
         count: u32,
         texture: Texture,
         blend: Blend,
+        /// No pixel is near an edge or a clip.
+        is_inside: bool,
+        /// The pixels they cover.
+        area: Area,
     },
     Quad(Quad),
     /// Fills every level of `output`: the first from `source`, the others from the one before.
@@ -354,10 +403,10 @@ pub(crate) struct Frame {
     pub slots: Vec<Slot>,
     pub surfaces: Vec<Surface>,
     pub commands: Vec<Command>,
+    pub below: Option<Rc<dyn Below>>,
+    /// Whether some of it shows what is behind it, as glass does.
+    pub is_clear: bool,
 }
-
-/// The slot the backend fills with GPUI's text settings.
-pub(crate) const TEXT_SLOT: u32 = 0;
 
 impl Frame {
     fn slot<T: Words>(&mut self, value: T) -> u32 {
@@ -391,6 +440,12 @@ impl Frame {
         self.surfaces[id].size = size;
         let target = self.surfaces[id].target;
         self.write(target, [origin[0], origin[1], size[0] as f32, size[1] as f32]);
+    }
+
+    /// Everything the frame reads or draws on in the window.
+    pub fn touched(&self) -> Area {
+        let areas = self.commands.iter().flat_map(|command| [command.seen(), command.drawn()]);
+        areas.flatten().fold(Area::default(), Area::union)
     }
 
     /// The part of a surface's texture that is in use, in parts of the texture.
@@ -428,16 +483,60 @@ impl Picture {
         [x / self.scale, y / self.scale, (x + width) / self.scale, (y + height) / self.scale]
     }
 
+    fn texels(self) -> Area {
+        let [left, top] = self.origin;
+        Area { left, top, right: left + self.size[0] as i32, bottom: top + self.size[1] as i32 }
+    }
+
     fn area(self) -> Area {
         let [left, top, right, bottom] = self.window_rect();
         Area::around(Rect::from_edges(left, top, right, bottom))
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct Clips {
     first: u32,
     count: u32,
+    /// Pixels none of them cuts.
+    inside: Area,
+}
+
+impl Default for Clips {
+    fn default() -> Self {
+        Self { first: 0, count: 0, inside: EVERYWHERE }
+    }
+}
+
+const EVERYWHERE: Area = Area { left: i32::MIN, top: i32::MIN, right: i32::MAX, bottom: i32::MAX };
+
+/// Pixels a rounded rectangle covers wholly, as one rectangle: the rows or the columns between its corners.
+fn inside(matrix: Affine, bounds: Rect, radii: CornerRadii) -> Area {
+    if matrix.b != 0.0 || matrix.c != 0.0 {
+        return Area::default();
+    }
+    let drawn = matrix.bounding_box(bounds);
+    let (scale_x, scale_y) = matrix.axis_scales();
+    let [top_left, bottom_left, bottom_right, top_right] = radii.values();
+    let radius = top_left.max(bottom_left).max(bottom_right).max(top_right) * CORNER_REACH;
+    let within = |by_x: f64, by_y: f64| {
+        const SLACK: f64 = 1e-3;
+        // An edge between two pixels is as soft as a pixel, and one on a pixel's edge is not.
+        let low = |edge: f64, by: f64| {
+            let edge = edge + by;
+            if by == 0.0 && (edge - edge.round()).abs() < SLACK { edge.round() } else { edge.ceil() + 1.0 }
+        };
+        let high = |edge: f64, by: f64| -low(-edge, by);
+        Area {
+            left: low(drawn.min_x(), by_x) as i32,
+            top: low(drawn.min_y(), by_y) as i32,
+            right: high(drawn.max_x(), by_x) as i32,
+            bottom: high(drawn.max_y(), by_y) as i32,
+        }
+    };
+    let (rows, columns) = (within(0.0, radius * scale_y), within(radius * scale_x, 0.0));
+    let count = |area: Area| u64::from(area.width()) * u64::from(area.height());
+    if count(rows) >= count(columns) { rows } else { columns }
 }
 
 /// What the layers above a layer decide for it.
@@ -447,29 +546,62 @@ struct Place {
     clips: Clips,
     /// Pixels outside of it are not seen.
     cull: Area,
+    /// The colour text ends up with when a filter gives it another one than it is drawn in.
+    ink: Option<[f32; 4]>,
+}
+
+/// About what [`Filter::VibrantColorMatrix`] makes of whatever is drawn, over a grey ground.
+fn ink(matrix: &ColorMatrix) -> [f32; 4] {
+    let channel = |row: usize| {
+        let [red, green, blue, alpha] = matrix.row(row);
+        (0.5 * (red + green + blue) + alpha + matrix.0[5 * row + 4]).clamp(0.0, 1.0)
+    };
+    [channel(0), channel(1), channel(2), 1.0]
 }
 
 /// A surface layers are being drawn into.
 struct Group {
-    surface: SurfaceId,
+    surface: Option<SurfaceId>,
     drawn: Area,
     isolated: bool,
+    scope: u64,
     /// Slots of draws that read the surface before it was finished, with the area they cover.
     readers: Vec<(u32, Area)>,
 }
 
+struct BehindSnap {
+    scope: u64,
+    area: Area,
+    picture: Picture,
+}
+
+struct CaptureSnap {
+    scope: u64,
+    area: Area,
+    scale_bits: u64,
+    source_area: Area,
+    picture: Picture,
+}
+
+const MAX_SNAP_CACHE: usize = 8;
+
 /// Finds the texels of a glyph: the font size in points, the display scale and the variant for a
-/// fraction of a pixel. Returns the tile and where its corner lies from the origin.
+/// fraction of a pixel, and how many times finer than the display it is. Returns the tile and where its corner lies from the origin.
 pub(crate) type GlyphSource<'a> =
-    dyn FnMut(&Glyph, u8) -> Option<(gpui::AtlasTile, gpui::Point<gpui::DevicePixels>)> + 'a;
+    dyn FnMut(&Glyph, u8, u8) -> Option<(gpui::AtlasTile, gpui::Point<gpui::DevicePixels>)> + 'a;
 
 pub(crate) struct FrameBuilder<'a> {
     frame: Frame,
     groups: Vec<Group>,
+    next_scope: u64,
+    behind_cache: Vec<BehindSnap>,
+    capture_cache: Vec<CaptureSnap>,
     /// The part of the window that may be read and drawn.
     window: Area,
     /// Physical pixels per point of the display.
     display_scale: f64,
+    /// What glass sees below everything, where the window is clear.
+    ground: Option<Color>,
     glyphs: &'a mut GlyphSource<'a>,
     /// Layers a portal shows instead of their own place.
     moved: Vec<usize>,
@@ -482,30 +614,38 @@ fn blur_reach(radius: f64) -> f64 {
 }
 
 /// Builds the draws of `root`, whose superlayer's points `placement` maps to window pixels.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build<'a>(
     root: &Layer,
     placement: Affine,
     window_size: [u32; 2],
     visible: Area,
     display_scale: f64,
+    ground: Option<Color>,
+    below: Option<Rc<dyn Below>>,
+    root_opacity: f64,
     glyphs: &'a mut GlyphSource<'a>,
 ) -> Frame {
     let whole = Area { left: 0, top: 0, right: window_size[0] as i32, bottom: window_size[1] as i32 };
-    let mut frame = Frame::default();
-    frame.slot([0.0f32; 8]);
+    let mut frame = Frame { below, ..Default::default() };
     let target = frame.slot([0.0, 0.0, window_size[0] as f32, window_size[1] as f32]);
     frame.surfaces.push(Surface { format: Format::Color, size: window_size, levels: 1, target });
     let mut builder = FrameBuilder {
         frame,
         groups: Vec::new(),
+        next_scope: 1,
+        behind_cache: Vec::new(),
+        capture_cache: Vec::new(),
         window: visible.intersection(whole),
         display_scale,
+        ground,
         glyphs,
         moved: Vec::new(),
         portals: Vec::new(),
     };
     builder.find_moved(root);
-    let place = Place { opacity: 1.0, clips: Clips::default(), cull: builder.window };
+    let place =
+        Place { opacity: root_opacity.clamp(0.0, 1.0), clips: Clips::default(), cull: builder.window, ink: None };
     if !place.cull.is_empty() {
         builder.child(root, placement, place);
     }
@@ -523,22 +663,44 @@ impl FrameBuilder<'_> {
         {
             self.moved.push(source.id());
         }
-        if let Some(mask) = layer.mask() {
-            self.find_moved(&mask);
-        }
-        for sublayer in layer.sublayers() {
-            self.find_moved(&sublayer);
-        }
+        layer.with_mask(|mask| {
+            if let Some(mask) = mask {
+                self.find_moved(mask);
+            }
+        });
+        layer.with_sublayers(|sublayers| {
+            for sublayer in sublayers {
+                self.find_moved(sublayer);
+            }
+        });
     }
 
-    fn target(&self) -> SurfaceId {
-        self.groups.last().map_or(WINDOW, |group| group.surface)
+    fn scope(&self) -> u64 {
+        self.groups.iter().rev().find(|group| group.isolated).map_or(0, |group| group.scope)
+    }
+
+    fn target(&mut self) -> SurfaceId {
+        if let Some(group) = self.groups.last() {
+            if let Some(surface) = group.surface {
+                return surface;
+            }
+            let surface = self.frame.surface(Format::Color, [0.0, 0.0], [1, 1], 1);
+            self.frame.commands.push(Command::Clear(surface));
+            self.groups.last_mut().expect("group checked above").surface = Some(surface);
+            return surface;
+        }
+        WINDOW
     }
 
     /// Notes that something was drawn at `area`.
     fn touch(&mut self, area: Area) {
         if let Some(group) = self.groups.last_mut() {
             group.drawn = group.drawn.union(area);
+        }
+        if !self.behind_cache.is_empty() || !self.capture_cache.is_empty() {
+            let scope = self.scope();
+            self.behind_cache.retain(|snap| !(snap.scope == scope && !snap.area.intersection(area).is_empty()));
+            self.capture_cache.retain(|snap| !(snap.scope == scope && !snap.source_area.intersection(area).is_empty()));
         }
     }
 
@@ -557,22 +719,31 @@ impl FrameBuilder<'_> {
         }
         let place = Place { opacity, ..place };
         let mode = layer.compositing_mode();
-        let mask = layer.mask();
+        let mask = if layer.has_mask() { layer.mask() } else { None };
         let backdrop = matches!(layer.role(), LayerRole::Backdrop(_));
-        let filters = if backdrop { Vec::new() } else { layer.filters() };
+        let has_filters = !backdrop && layer.has_filters();
 
-        if let [Filter::VibrantColorMatrix { matrix: colors, clamp_limit, preserves_hue }] = &filters[..]
-            && mask.is_none()
-            && mode == CompositingMode::SourceOver
-            && let Some((field, light, own)) = only_light(layer)
-        {
-            let vibrancy = Vibrancy { matrix: *colors, clamp_limit: *clamp_limit, preserves_hue: *preserves_hue };
-            self.light(&field, light, matrix.after(own), place, Some(vibrancy));
-            return;
+        if has_filters {
+            let light_vibrancy = layer.with_filters(|filters| match &filters[..] {
+                [Filter::VibrantColorMatrix { matrix: colors, clamp_limit, preserves_hue }]
+                    if mask.is_none() && mode == CompositingMode::SourceOver =>
+                {
+                    only_light(layer).map(|(field, light, own)| {
+                        let vibrancy =
+                            Vibrancy { matrix: *colors, clamp_limit: *clamp_limit, preserves_hue: *preserves_hue };
+                        (field, light, own, vibrancy)
+                    })
+                }
+                _ => None,
+            });
+            if let Some((field, light, own, vibrancy)) = light_vibrancy {
+                self.light(&field, light, matrix.after(own), place, Some(vibrancy));
+                return;
+            }
         }
-        let grouped = !filters.is_empty()
+        let grouped = has_filters
             || mask.is_some()
-            || layer.isolates()
+            || (layer.isolates() && needs_isolation(layer))
             || mode == CompositingMode::DestinationIn
             || (mode != CompositingMode::SourceOver && (backdrop || layer.has_sublayers()))
             || (opacity < 1.0 && drawn_parts(layer, 2) > 1);
@@ -583,22 +754,57 @@ impl FrameBuilder<'_> {
 
         let (scale_x, scale_y) = matrix.axis_scales();
         let scale = scale_x.max(scale_y);
-        let reach = filters.iter().map(|filter| filter_reach(filter) * scale).sum::<f64>();
-        let inner =
-            Place { opacity: 1.0, clips: Clips::default(), cull: place.cull.outset(reach.ceil().min(4096.0) as i32) };
+        let (reach, colored) = if has_filters {
+            layer.with_filters(|filters| {
+                let reach = filters.iter().map(|filter| filter_reach(filter) * scale).sum::<f64>();
+                let colored = filters.iter().find_map(|filter| match filter {
+                    Filter::VibrantColorMatrix { matrix, .. } => Some(ink(matrix)),
+                    _ => None,
+                });
+                (reach, colored)
+            })
+        } else {
+            (0.0, None)
+        };
+        let inner = Place {
+            opacity: 1.0,
+            clips: Clips::default(),
+            cull: place.cull.outset(reach.ceil().min(4096.0) as i32),
+            ink: colored.or(place.ink),
+        };
         self.open(layer.isolates());
         self.contents(layer, matrix, inner, CompositingMode::SourceOver);
+        // A displacement repeats the edge of what it reads, and the group is cropped to what was drawn.
+        if has_filters
+            && layer.with_filters(|filters| filters.iter().any(|filter| matches!(filter, Filter::Displacement { .. })))
+            && let Some(group) = self.groups.last_mut()
+            && !group.drawn.is_empty()
+        {
+            group.drawn = group.drawn.outset(1);
+        }
         let Some(mut picture) = self.close() else { return };
 
         let mut vibrancy = None;
-        for filter in &filters {
-            if let Filter::VibrantColorMatrix { matrix, clamp_limit, preserves_hue } = filter {
-                vibrancy = Some(Vibrancy { matrix: *matrix, clamp_limit: *clamp_limit, preserves_hue: *preserves_hue });
-                continue;
-            }
-            match self.filtered(picture, filter, layer, matrix, place.cull) {
-                Some(result) => picture = result,
-                None => return,
+        if has_filters {
+            let applied = layer.with_filters(|filters| {
+                for filter in filters {
+                    if let Filter::VibrantColorMatrix { matrix, clamp_limit, preserves_hue } = filter {
+                        vibrancy = Some(Vibrancy {
+                            matrix: *matrix,
+                            clamp_limit: *clamp_limit,
+                            preserves_hue: *preserves_hue,
+                        });
+                        continue;
+                    }
+                    match self.filtered(picture, filter, layer, matrix, place.cull) {
+                        Some(result) => picture = result,
+                        None => return false,
+                    }
+                }
+                true
+            });
+            if !applied {
+                return;
             }
         }
         let mask = match mask {
@@ -631,7 +837,7 @@ impl FrameBuilder<'_> {
     /// Draws a layer into a surface of its own.
     fn picture_of(&mut self, layer: &Layer, matrix: Affine, cull: Area) -> Option<Picture> {
         self.open(true);
-        self.layer(layer, matrix, Place { opacity: 1.0, clips: Clips::default(), cull });
+        self.layer(layer, matrix, Place { opacity: 1.0, clips: Clips::default(), cull, ink: None });
         self.close()
     }
 
@@ -653,22 +859,34 @@ impl FrameBuilder<'_> {
         let curve = layer.corner_curve();
         let blend = Blend::Mode(mode);
         let shadow = layer.shadow();
+        let mut inner_shadow = None;
         if shadow.opacity > 0.0 && shadow.color.alpha > 0.0 {
-            self.shape(
-                ShapeDraw {
-                    parameters: [shadow.radius.max(1e-3) as f32, u32::from(shadow.punches_out) as f32, 0.0, 0.0],
-                    reach: 3.0 * shadow.radius,
-                    corners: Some((radii, curve)),
-                    blend,
-                    ..ShapeDraw::new(
-                        ShapeKind::Shadow,
-                        bounds,
-                        matrix.after(Affine::translation(shadow.offset.x, shadow.offset.y)),
-                        shadow.color.premultiplied(place.opacity * shadow.opacity),
-                    )
-                },
-                place,
-            );
+            let inside = shadow.placement == ShadowPlacement::Inside;
+            let (kind, reach, moved) = if inside {
+                (ShapeKind::InnerShadow, 0.0, matrix)
+            } else {
+                let moved = matrix.after(Affine::translation(shadow.offset.x, shadow.offset.y));
+                (ShapeKind::Shadow, 3.0 * shadow.radius, moved)
+            };
+            let punches_out = u32::from(shadow.placement == ShadowPlacement::Around);
+            let color = shadow.color.premultiplied(place.opacity * shadow.opacity);
+            let draw = ShapeDraw {
+                parameters: [
+                    shadow.radius.max(1e-3) as f32,
+                    punches_out as f32,
+                    shadow.offset.x as f32,
+                    shadow.offset.y as f32,
+                ],
+                reach,
+                corners: Some((radii, curve)),
+                blend,
+                ..ShapeDraw::new(kind, bounds, moved, color)
+            };
+            if inside {
+                inner_shadow = Some(draw);
+            } else {
+                self.shape(draw, place);
+            }
         }
         let background = layer.background();
         if background.alpha > 0.0 {
@@ -681,25 +899,37 @@ impl FrameBuilder<'_> {
                 place,
             );
         }
-        let contents = layer.contents();
+        if let Some(shadow) = inner_shadow {
+            self.shape(shadow, place);
+        }
+        let has_contents = layer.has_contents();
         let portal = match layer.role() {
             LayerRole::Portal(portal) => Some(portal),
             _ => None,
         };
-        if matches!(contents, Contents::None) && !layer.has_sublayers() && portal.is_none() {
+        if !has_contents && !layer.has_sublayers() && portal.is_none() {
             return;
         }
+        let (clips_len, shapes_len, cmds_len) =
+            (self.frame.clips.len(), self.frame.shapes.len(), self.frame.commands.len());
         let mut inner = place;
         if layer.masks_to_bounds() {
             let Some(clipped) = self.clipped(place, matrix, bounds, radii, curve) else { return };
             inner = clipped;
         }
-        self.own_contents(contents, bounds, matrix, inner, blend);
-        for sublayer in layer.sublayers() {
-            self.child(&sublayer, matrix, inner);
+        if has_contents {
+            layer.with_contents(|contents| self.own_contents(contents, bounds, matrix, inner, blend));
         }
+        layer.with_sublayers(|sublayers| {
+            for sublayer in sublayers {
+                self.child(sublayer, matrix, inner);
+            }
+        });
         if let Some(portal) = portal {
             self.portal(&portal, matrix, inner);
+        }
+        if self.frame.shapes.len() == shapes_len && self.frame.commands.len() == cmds_len {
+            self.frame.clips.truncate(clips_len);
         }
     }
 
@@ -715,7 +945,7 @@ impl FrameBuilder<'_> {
         }
     }
 
-    fn own_contents(&mut self, contents: Contents, bounds: Rect, matrix: Affine, place: Place, blend: Blend) {
+    fn own_contents(&mut self, contents: &Contents, bounds: Rect, matrix: Affine, place: Place, blend: Blend) {
         match contents {
             Contents::None => {}
             Contents::Image { data, tint } => {
@@ -727,9 +957,21 @@ impl FrameBuilder<'_> {
                 self.shape(
                     ShapeDraw {
                         source,
-                        texture: Texture::Image(data),
+                        texture: Texture::Image(data.clone()),
                         blend,
                         ..ShapeDraw::new(kind, bounds, matrix, color)
+                    },
+                    place,
+                );
+            }
+            Contents::Capture(capture) => {
+                let [width, height] = capture.size.get().map(|side| side as f32);
+                self.shape(
+                    ShapeDraw {
+                        source: [0.0, 0.0, width, height],
+                        texture: Texture::Capture(capture.clone()),
+                        blend,
+                        ..ShapeDraw::new(ShapeKind::Image, bounds, matrix, [place.opacity as f32; 4])
                     },
                     place,
                 );
@@ -738,7 +980,7 @@ impl FrameBuilder<'_> {
                 let at = |part: Point| {
                     point(bounds.origin.x + part.x * bounds.size.width, bounds.origin.y + part.y * bounds.size.height)
                 };
-                let (start, end) = (at(start), at(end));
+                let (start, end) = (at(*start), at(*end));
                 self.shape(
                     ShapeDraw {
                         source: [start.x as f32, start.y as f32, end.x as f32, end.y as f32],
@@ -749,24 +991,38 @@ impl FrameBuilder<'_> {
                     place,
                 );
             }
-            Contents::Text { glyphs, color } => {
+            Contents::Text { glyphs, color, fineness } => {
                 let color = color.premultiplied(place.opacity);
                 for glyph in glyphs.iter() {
-                    self.glyph(glyph, matrix, color, place, blend);
+                    self.glyph(glyph, matrix, color, *fineness, place, blend);
                 }
             }
         }
     }
 
-    fn glyph(&mut self, glyph: &Glyph, matrix: Affine, color: [f32; 4], place: Place, blend: Blend) {
+    fn glyph(&mut self, glyph: &Glyph, matrix: Affine, color: [f32; 4], fineness: u8, place: Place, blend: Blend) {
         let origin = matrix.apply(glyph.origin);
+        // Conservatively cull glyphs well outside the visible clip before hitting the glyph atlas.
+        let (sx, sy) = matrix.axis_scales();
+        let pad_x = glyph.size * sx * 2.5 + 4.0;
+        let pad_y = glyph.size * sy * 2.5 + 4.0;
+        let cull = place.cull;
+        if origin.x + pad_x < f64::from(cull.left)
+            || origin.x - pad_x > f64::from(cull.right)
+            || origin.y + pad_y < f64::from(cull.top)
+            || origin.y - pad_y > f64::from(cull.bottom)
+        {
+            return;
+        }
         let scale = self.display_scale;
         // Text that is only moved keeps its pixels sharp. Everything else is sampled.
         let upright =
             matrix.b == 0.0 && matrix.c == 0.0 && (matrix.a - scale).abs() < 1e-6 && (matrix.d - scale).abs() < 1e-6;
         let quarter = if upright { (origin.x * 4.0).round() } else { 0.0 };
         let variant = quarter.rem_euclid(4.0) as u8;
-        let Some((tile, corner)) = (self.glyphs)(glyph, variant) else { return };
+        let fineness = if upright { 1 } else { fineness };
+        let Some((tile, corner)) = (self.glyphs)(glyph, variant, fineness) else { return };
+        let scale = scale * f64::from(fineness);
         let texels = tile.bounds;
         let (left, top) = (texels.origin.x.0 as f32, texels.origin.y.0 as f32);
         let (width, height) = (f64::from(texels.size.width.0), f64::from(texels.size.height.0));
@@ -784,6 +1040,7 @@ impl FrameBuilder<'_> {
                 source: [left, top, left + width as f32, top + height as f32],
                 texture: Texture::Atlas(tile.texture_id),
                 exact: upright,
+                end_color: place.ink.unwrap_or(color),
                 blend,
                 ..ShapeDraw::new(kind, rect, matrix, color)
             },
@@ -811,8 +1068,7 @@ impl FrameBuilder<'_> {
         let (radii, curve) = draw.corners.unwrap_or((CornerRadii::all(0.0), CornerCurve::Circular));
         let radii = fitted(radii, bounds.size);
         let blends = corner_blends(radii, bounds.size);
-        let index = self.frame.shapes.len() as u32;
-        self.frame.shapes.push(ShapeInstance {
+        let instance = ShapeInstance {
             rect: [bounds.min_x(), bounds.min_y(), bounds.max_x(), bounds.max_y()].map(|v| v as f32),
             matrix: linear(draw.matrix),
             offset: [draw.matrix.tx as f32, draw.matrix.ty as f32],
@@ -828,29 +1084,49 @@ impl FrameBuilder<'_> {
             continuous: u32::from(curve == CornerCurve::Continuous),
             first_clip: place.clips.first,
             clip_count: place.clips.count,
-        });
-        let on = self.target();
-        if let Some(Command::Shapes { target, first, count, texture, blend }) = self.frame.commands.last_mut()
-            && *target == on
-            && *blend == draw.blend
+            part: area.edges(),
+        };
+        let is_even = matches!(draw.kind, ShapeKind::Fill | ShapeKind::Image | ShapeKind::Gradient);
+        let whole = if is_even { inside(draw.matrix, bounds, radii) } else { Area::default() };
+        match area.split(whole.intersection(place.clips.inside)) {
+            Some((middle, around)) => {
+                self.instance(instance, middle, draw.texture.clone(), draw.blend, true);
+                for part in around.into_iter().filter(|part| !part.is_empty()) {
+                    self.instance(instance, part, draw.texture.clone(), draw.blend, false);
+                }
+            }
+            None => self.instance(instance, area, draw.texture, draw.blend, false),
+        }
+    }
+
+    /// Draws the pixels of a shape that lie in `area`, together with the shapes before it where that works.
+    fn instance(&mut self, shape: ShapeInstance, area: Area, own: Texture, blend: Blend, is_inside: bool) {
+        let index = self.frame.shapes.len() as u32;
+        self.frame.shapes.push(ShapeInstance { part: area.edges(), ..shape });
+        let target = self.target();
+        if let Some(Command::Shapes { target: on, first, count, texture, blend: with, is_inside: of, area: covered }) =
+            self.frame.commands.last_mut()
+            && (*on, *with, *of) == (target, blend, is_inside)
             && *first + *count == index
         {
-            if matches!(texture, Texture::None) {
-                *texture = draw.texture;
+            let nothing_yet = matches!(texture, Texture::None);
+            if nothing_yet || matches!(own, Texture::None) || texture.same(&own) {
+                if nothing_yet {
+                    *texture = own;
+                }
                 *count += 1;
-                return;
-            }
-            if matches!(draw.texture, Texture::None) || texture.same(&draw.texture) {
-                *count += 1;
+                *covered = covered.union(area);
                 return;
             }
         }
         self.frame.commands.push(Command::Shapes {
-            target: on,
+            target,
             first: index,
             count: 1,
-            texture: draw.texture,
-            blend: draw.blend,
+            texture: own,
+            blend,
+            is_inside,
+            area,
         });
     }
 
@@ -867,9 +1143,13 @@ impl FrameBuilder<'_> {
         if cull.is_empty() || bounds.is_empty() {
             return None;
         }
+        let radii = fitted(radii, bounds.size);
+        let whole = inside(matrix, bounds, radii);
+        if cull.intersection(whole) == cull {
+            return Some(Place { cull, ..place });
+        }
         let center = bounds.center();
         let inverse = Affine::translation(-center.x, -center.y).after(matrix.inverse()?);
-        let radii = fitted(radii, bounds.size);
         let blends = corner_blends(radii, bounds.size);
         let first = self.frame.clips.len() as u32;
         for index in place.clips.first..place.clips.first + place.clips.count {
@@ -885,21 +1165,35 @@ impl FrameBuilder<'_> {
             continuous: u32::from(curve == CornerCurve::Continuous),
             padding: [0; 3],
         });
-        Some(Place { clips: Clips { first, count: place.clips.count + 1 }, cull, ..place })
+        let inside = place.clips.inside.intersection(whole);
+        Some(Place { clips: Clips { first, count: place.clips.count + 1, inside }, cull, ..place })
     }
 
     fn open(&mut self, isolated: bool) {
-        let surface = self.frame.surface(Format::Color, [0.0, 0.0], [1, 1], 1);
-        self.frame.commands.push(Command::Clear(surface));
-        self.groups.push(Group { surface, drawn: Area::default(), isolated, readers: Vec::new() });
+        let scope = if isolated {
+            let id = self.next_scope;
+            self.next_scope += 1;
+            id
+        } else {
+            self.scope()
+        };
+        self.groups.push(Group { surface: None, drawn: Area::default(), isolated, scope, readers: Vec::new() });
     }
 
     /// Ends the group opened last. Nothing is returned when nothing was drawn.
     fn close(&mut self) -> Option<Picture> {
         let group = self.groups.pop().expect("every group is closed once");
+        if group.isolated {
+            self.behind_cache.retain(|snap| snap.scope != group.scope);
+            self.capture_cache.retain(|snap| snap.scope != group.scope);
+        }
+        let surface = group.surface?;
         let area = group.drawn;
+        if area.is_empty() {
+            return None;
+        }
         let size = [area.width(), area.height()];
-        self.frame.place_surface(group.surface, area.origin(), size);
+        self.frame.place_surface(surface, area.origin(), size);
         for (slot, reader) in group.readers {
             let input = SurfaceInput {
                 rect: reader.edges(),
@@ -910,12 +1204,7 @@ impl FrameBuilder<'_> {
             };
             self.frame.write(slot, input);
         }
-        (!area.is_empty()).then_some(Picture {
-            surface: group.surface,
-            origin: [area.left, area.top],
-            size,
-            scale: 1.0,
-        })
+        Some(Picture { surface, origin: [area.left, area.top], size, scale: 1.0 })
     }
 
     fn new_picture(&mut self, area: Area) -> Picture {
@@ -952,11 +1241,35 @@ impl FrameBuilder<'_> {
         clips: Clips,
     ) {
         let edges = |picture: Picture| [0.0, 0.0, picture.size[0] as f32, picture.size[1] as f32];
+        let split = area.split(clips.inside).filter(|_| mask.is_none());
+        if let Some((middle, around)) = split
+            && clips.count > 0
+        {
+            self.surface_quad_clipped(target, picture, mask, middle, blend, color, Clips::default());
+            for part in around.into_iter().filter(|part| !part.is_empty()) {
+                self.surface_quad_clipped(
+                    target,
+                    picture,
+                    mask,
+                    part,
+                    blend,
+                    color,
+                    Clips { inside: Area::default(), ..clips },
+                );
+            }
+            return;
+        }
+        let program = match (picture.scale == 1.0, split.is_some()) {
+            (true, false) => &shaders::SURFACE_PS,
+            (true, true) => &shaders::SURFACE_INSIDE_PS,
+            (false, false) => &shaders::ENLARGED_PS,
+            (false, true) => &shaders::ENLARGED_INSIDE_PS,
+        };
         let place = self.frame.slot(SurfaceInput {
             rect: area.edges(),
             origin: picture.origin.map(|v| v as f32),
             limits: edges(picture),
-            second_origin: mask.map_or([0.0; 2], |mask| mask.origin.map(|v| v as f32)),
+            second_origin: mask.map_or([picture.scale as f32; 2], |mask| mask.origin.map(|v| v as f32)),
             second_limits: mask.map_or([0.0; 4], edges),
             color,
             masking: mask.is_some().into(),
@@ -964,15 +1277,18 @@ impl FrameBuilder<'_> {
             clip_count: clips.count,
             ..Default::default()
         });
-        let mut textures = vec![(0, picture.surface)];
-        textures.extend(mask.map(|mask| (1, mask.surface)));
+        let mut textures = InlineList::from_iter([(0, picture.surface)]);
+        if let Some(mask) = mask {
+            textures.push((1, mask.surface));
+        }
         self.frame.commands.push(Command::Quad(Quad {
             target,
-            program: &shaders::SURFACE_PS,
+            program,
             blend,
             place,
             textures,
-            slots: vec![(3, place)],
+            slots: InlineList::from_iter([(3, place)]),
+            area,
         }));
     }
 
@@ -987,9 +1303,10 @@ impl FrameBuilder<'_> {
         if area.is_empty() {
             return;
         }
+        let target = self.target();
         self.touch(area);
         let color = [place.opacity as f32; 4];
-        self.surface_quad_clipped(self.target(), picture, mask, area, Blend::Mode(mode), color, place.clips);
+        self.surface_quad_clipped(target, picture, mask, area, Blend::Mode(mode), color, place.clips);
     }
 
     /// Draws what is behind `coverage` through a colour matrix.
@@ -1001,16 +1318,50 @@ impl FrameBuilder<'_> {
             second_limits: [0.0, 0.0, coverage.size[0] as f32, coverage.size[1] as f32],
             ..vibrancy.input(area, behind, place)
         };
+        let target = self.target();
         self.touch(area);
         let place = self.frame.slot(input);
         self.frame.commands.push(Command::Quad(Quad {
-            target: self.target(),
+            target,
             program: &shaders::BACKDROP_MATRIX_PS,
             blend: Blend::Mode(CompositingMode::SourceOver),
             place,
-            textures: vec![(0, behind.surface), (1, coverage.surface)],
-            slots: vec![(3, place)],
+            textures: InlineList::from_iter([(0, behind.surface), (1, coverage.surface)]),
+            slots: InlineList::from_iter([(3, place)]),
+            area,
         }));
+    }
+
+    fn put_under(&mut self, target: SurfaceId, area: Area, color: Color) {
+        let first = self.frame.shapes.len() as u32;
+        self.frame.shapes.push(ShapeInstance {
+            rect: [area.left, area.top, area.right, area.bottom].map(|edge| edge as f32),
+            matrix: [1.0, 0.0, 0.0, 1.0],
+            offset: [0.0; 2],
+            // The edge is soft, and lies outside of what is seen.
+            outset: [1.0; 2],
+            radii: [0.0; 4],
+            blend_x: [0.0; 4],
+            blend_y: [0.0; 4],
+            color: color.premultiplied(1.0),
+            end_color: [0.0; 4],
+            source: [0.0; 4],
+            parameters: [0.0; 4],
+            kind: ShapeKind::Fill as u32,
+            continuous: 0,
+            first_clip: 0,
+            clip_count: 0,
+            part: area.edges(),
+        });
+        self.frame.commands.push(Command::Shapes {
+            target,
+            first,
+            count: 1,
+            texture: Texture::None,
+            blend: Blend::Under,
+            is_inside: true,
+            area,
+        });
     }
 
     /// What is drawn so far at `area`, in a surface that can be read.
@@ -1019,26 +1370,46 @@ impl FrameBuilder<'_> {
         if area.is_empty() {
             return None;
         }
+        let scope = self.scope();
+        if let Some(snap) = self.behind_cache.iter().find(|snap| snap.scope == scope && snap.area == area) {
+            return Some(snap.picture);
+        }
         let picture = self.new_picture(area);
         let start = self.groups.iter().rposition(|group| group.isolated);
         match start {
             Some(_) => self.frame.commands.push(Command::Clear(picture.surface)),
-            None => self.frame.commands.push(Command::Copy { from: area, to: picture.surface }),
+            None => {
+                self.frame.commands.push(Command::Copy { from: area, to: picture.surface });
+                if let Some(ground) = self.ground {
+                    self.put_under(picture.surface, area, ground);
+                } else if self.frame.below.is_some() {
+                    let second_origin = self.frame.surfaces[WINDOW].size.map(|side| side as f32);
+                    let place =
+                        self.frame.slot(SurfaceInput { rect: area.edges(), second_origin, ..Default::default() });
+                    self.frame.commands.push(Command::Below { to: picture.surface, place });
+                }
+            }
         }
         for index in start.unwrap_or(0)..self.groups.len() {
+            let group = &mut self.groups[index];
+            let Some(group_surface) = group.surface else { continue };
             // How large the group gets is not known before it is closed.
             let slot = self.frame.slot(SurfaceInput::default());
-            let group = &mut self.groups[index];
             group.readers.push((slot, area));
             self.frame.commands.push(Command::Quad(Quad {
                 target: picture.surface,
                 program: &shaders::SURFACE_PS,
                 blend: Blend::Mode(CompositingMode::SourceOver),
                 place: slot,
-                textures: vec![(0, group.surface)],
-                slots: vec![(3, slot)],
+                textures: InlineList::from_iter([(0, group_surface)]),
+                slots: InlineList::from_iter([(3, slot)]),
+                area,
             }));
         }
+        if self.behind_cache.len() >= MAX_SNAP_CACHE {
+            self.behind_cache.remove(0);
+        }
+        self.behind_cache.push(BehindSnap { scope, area, picture });
         Some(picture)
     }
 
@@ -1067,6 +1438,15 @@ impl FrameBuilder<'_> {
         if scale >= 1.0 {
             return self.behind(area);
         }
+        let scope = self.scope();
+        let scale_bits = scale.to_bits();
+        if let Some(snap) = self
+            .capture_cache
+            .iter()
+            .find(|snap| snap.scope == scope && snap.area == area && snap.scale_bits == scale_bits)
+        {
+            return Some(snap.picture);
+        }
         let taps = if scale >= 0.5 {
             1
         } else if scale >= 0.25 {
@@ -1081,7 +1461,8 @@ impl FrameBuilder<'_> {
             f64::from(area.width()) / scale,
             f64::from(area.height()) / scale,
         );
-        let source = self.behind(Area::around(needed.outset(margin)))?;
+        let source_area = Area::around(needed.outset(margin));
+        let source = self.behind(source_area)?;
         let mut input = DownsampleInput {
             scale: [(1.0 / scale) as f32; 2],
             offset: [
@@ -1113,10 +1494,22 @@ impl FrameBuilder<'_> {
             program: &shaders::DOWNSAMPLE_PS,
             blend: Blend::Replace,
             place,
-            textures: vec![(0, source.surface)],
-            slots: vec![(4, slot)],
+            textures: InlineList::from_iter([(0, source.surface)]),
+            slots: InlineList::from_iter([(4, slot)]),
+            area,
         }));
-        Some(Picture { surface, origin: [area.left, area.top], size, scale })
+        let picture = Picture { surface, origin: [area.left, area.top], size, scale };
+        if self.capture_cache.len() >= MAX_SNAP_CACHE {
+            self.capture_cache.remove(0);
+        }
+        self.capture_cache.push(CaptureSnap {
+            scope,
+            area,
+            scale_bits,
+            source_area: source_area.intersection(self.window),
+            picture,
+        });
+        Some(picture)
     }
 
     /// A picture blurred at every width up to the largest radius, in its own texels.
@@ -1152,33 +1545,42 @@ impl FrameBuilder<'_> {
     }
 
     fn backdrop(&mut self, layer: &BackdropLayer, matrix: Affine, place: Place) {
-        let filters = layer.filters();
-        if let [Filter::GlassBackground { inputs, shape }] = &filters[..] {
-            self.glass(layer, matrix, place, inputs, shape);
-            return;
-        }
-        let (scale_x, scale_y) = matrix.axis_scales();
-        let reach = filters.iter().map(filter_reach).sum::<f64>().max(layer.margin()) * scale_x.max(scale_y);
-        let seen = place.cull.outset(reach.ceil().min(4096.0) as i32);
-        let region = matrix.bounding_box(layer.bounds().outset(layer.margin())).intersection(seen.rect());
-        let Some(mut picture) = self.capture(region, layer.scale(), false) else { return };
-        if picture.scale != 1.0 && !matches!(filters.first(), Some(Filter::Blur { .. })) {
-            let same = Filter::ColorMatrix(ColorMatrix::IDENTITY);
-            match self.filtered(picture, &same, layer, matrix, seen) {
-                Some(result) => picture = result,
-                None => return,
+        self.frame.is_clear = true;
+        layer.with_filters(|filters| {
+            match filters {
+                [Filter::GlassBackground { inputs, shape }] => {
+                    return self.glass(layer, matrix, place, GlassStage::Background(inputs), shape);
+                }
+                [Filter::GlassForeground { inputs, shape }] => {
+                    if inputs.is_visible() {
+                        self.glass(layer, matrix, place, GlassStage::Foreground(inputs), shape);
+                    }
+                    return;
+                }
+                _ => {}
             }
-        }
-        for filter in &filters {
-            match self.filtered(picture, filter, layer, matrix, seen) {
-                Some(result) => picture = result,
-                None => return,
+            let (scale_x, scale_y) = matrix.axis_scales();
+            let reach = filters.iter().map(filter_reach).sum::<f64>().max(layer.margin()) * scale_x.max(scale_y);
+            let seen = place.cull.outset(reach.ceil().min(4096.0) as i32);
+            let region = matrix.bounding_box(layer.bounds().outset(layer.margin())).intersection(seen.rect());
+            let Some(mut picture) = self.capture(region, layer.scale(), false) else { return };
+            // A blur works on the texels there are, everything else on pixels.
+            let blurs = matches!(filters.first(), Some(Filter::Blur { .. }));
+            let full = Filter::ColorMatrix(ColorMatrix::IDENTITY);
+            let (first, others) = filters.split_at(usize::from(blurs));
+            for filter in
+                first.iter().chain((picture.scale != 1.0 && !others.is_empty()).then_some(&full)).chain(others)
+            {
+                match self.filtered(picture, filter, layer, matrix, seen) {
+                    Some(result) => picture = result,
+                    None => return,
+                }
             }
-        }
-        let clipped = self.clipped(place, matrix, layer.bounds(), layer.corner_radii(), layer.corner_curve());
-        if let Some(place) = clipped {
-            self.composite(picture, None, place, CompositingMode::SourceOver);
-        }
+            let clipped = self.clipped(place, matrix, layer.bounds(), layer.corner_radii(), layer.corner_curve());
+            if let Some(place) = clipped {
+                self.composite(picture, None, place, CompositingMode::SourceOver);
+            }
+        });
     }
 
     /// Runs one filter. The result has a texel for every pixel.
@@ -1191,7 +1593,6 @@ impl FrameBuilder<'_> {
         seen: Area,
     ) -> Option<Picture> {
         let (scale_x, scale_y) = matrix.axis_scales();
-        let scale = scale_x.max(scale_y);
         let input = self.frame.region(picture);
         let whole = picture.area();
         match filter {
@@ -1200,40 +1601,19 @@ impl FrameBuilder<'_> {
                 /// `kColorOperationMatrix4x4Bias`: over straight colours.
                 const STRAIGHT: u32 = 4;
                 let slot = self.frame.slot(ColorMatrixInput { input, columns, color: OPAQUE, operation: STRAIGHT });
-                self.filter_quad(whole, &shaders::COLOR_MATRIX_PS, vec![(0, picture.surface)], (3, slot))
+                self.filter_quad(
+                    whole,
+                    &shaders::COLOR_MATRIX_PS,
+                    InlineList::from_iter([(0, picture.surface)]),
+                    (3, slot),
+                )
             }
-            Filter::OpacityPair { amount } => {
-                let slot =
-                    self.frame.slot(OpacityPairInput { input, amount: *amount as f32, transparent_amount: 1.0 - 1e-4 });
-                self.filter_quad(whole, &shaders::OPACITY_PAIR_PS, vec![(0, picture.surface)], (4, slot))
-            }
-            Filter::Blur { radius } => {
-                let texels = radius * scale * picture.scale;
-                if texels <= 0.0 {
-                    return Some(picture);
-                }
-                let radii = BlurRadii { smallest: texels, largest: texels, fill: false };
-                let chain = self.chain(picture, radii)?;
-                let area = whole.outset(blur_reach(radius * scale).ceil() as i32).intersection(seen);
-                if area.is_empty() {
-                    return None;
-                }
-                let shrink = if chain.layout.skips_base { 0.5 } else { 1.0 };
-                let per_pixel = shrink * picture.scale;
-                let size = chain.layout.size.map(f64::from);
-                let slot = self.frame.slot(BlurInput {
-                    input_min: area.origin(),
-                    input_max: [area.right as f32, area.bottom as f32],
-                    chain_origin: std::array::from_fn(|i| {
-                        ((chain.layout.origin[i] - f64::from(picture.origin[i])) / picture.scale) as f32
-                    }),
-                    chain_size: size.map(|side| (side / per_pixel) as f32),
-                    tap: size.map(|side| (0.25 / side) as f32),
-                    radius: (1.6 * radius * scale * per_pixel) as f32,
-                    ..Default::default()
-                });
-                self.filter_quad(area, &shaders::CHAIN_BLUR_PS, vec![(6, chain.surface)], (10, slot))
-            }
+            Filter::Blur { radius } => Some(self.blurred(
+                picture,
+                [radius * scale_x * picture.scale, radius * scale_y * picture.scale],
+                matches!(layer.role(), LayerRole::Backdrop(_)),
+                seen,
+            )),
             Filter::Displacement { amount, map } => {
                 let placement = matrix.after(layer.placement_in_root().inverse()?).after(map.placement_in_root());
                 let map = self.displacement_map(map, placement, seen)?;
@@ -1248,19 +1628,65 @@ impl FrameBuilder<'_> {
                     amount: [(amount * scale_x) as f32, (amount * scale_y) as f32],
                     has_map: 1,
                 });
-                let textures = vec![(0, picture.surface), (1, map.surface)];
+                let textures = InlineList::from_iter([(0, picture.surface), (1, map.surface)]);
                 self.filter_quad(area, &shaders::DISPLACEMENT_MAP_PS, textures, (7, slot))
             }
-            // The first is only for backdrops, the second is part of compositing.
-            Filter::GlassBackground { .. } | Filter::VibrantColorMatrix { .. } => Some(picture),
+            // Glass is only for backdrops, vibrancy is part of compositing.
+            Filter::GlassBackground { .. } | Filter::GlassForeground { .. } | Filter::VibrantColorMatrix { .. } => {
+                Some(picture)
+            }
         }
+    }
+
+    /// IPR's `BlurFilter`: a Gaussian over texels, one axis after the other. What is outside of the
+    /// picture is empty, or left out of the average where a capture ends.
+    fn blurred(&mut self, mut picture: Picture, sigmas: [f64; 2], normalizes_edges: bool, seen: Area) -> Picture {
+        for (axis, sigma) in sigmas.into_iter().enumerate() {
+            if sigma <= 0.0 {
+                continue;
+            }
+            let reach = blur_reach(sigma).ceil().min(4096.0) as i32;
+            let mut area = picture.texels();
+            if !normalizes_edges {
+                let spread = [reach + 1, 0];
+                let grown = Area {
+                    left: area.left - spread[axis],
+                    right: area.right + spread[axis],
+                    top: area.top - spread[1 - axis],
+                    bottom: area.bottom + spread[1 - axis],
+                };
+                // The other axis still reads what is out of sight.
+                area = if axis == 0 { grown } else { grown.intersection(seen) };
+            }
+            let result = Picture { scale: picture.scale, ..self.new_picture(area) };
+            let place = self.quad_place(area);
+            let mut words = [0u32; 10];
+            words[..2].copy_from_slice(&picture.origin.map(|v| (v as f32).to_bits()));
+            words[2..4].copy_from_slice(&picture.size.map(|v| (v as f32).to_bits()));
+            words[4 + axis] = 1.0f32.to_bits();
+            words[6] = (sigma as f32).to_bits();
+            words[7] = reach as u32;
+            words[8] = normalizes_edges.into();
+            let slot = self.frame.slot(words);
+            self.frame.commands.push(Command::Quad(Quad {
+                target: result.surface,
+                program: &shaders::GAUSSIAN_BLUR_PS,
+                blend: Blend::Replace,
+                place,
+                textures: InlineList::from_iter([(0, picture.surface)]),
+                slots: InlineList::from_iter([(6, slot)]),
+                area,
+            }));
+            picture = result;
+        }
+        picture
     }
 
     fn filter_quad(
         &mut self,
         area: Area,
         program: &'static Program,
-        textures: Vec<(u32, SurfaceId)>,
+        textures: InlineList<(u32, SurfaceId), 2>,
         slot: (u32, u32),
     ) -> Option<Picture> {
         let result = self.new_picture(area);
@@ -1271,7 +1697,8 @@ impl FrameBuilder<'_> {
             blend: Blend::Replace,
             place,
             textures,
-            slots: vec![slot],
+            slots: InlineList::from_iter([slot]),
+            area,
         }));
         Some(result)
     }
@@ -1308,8 +1735,9 @@ impl FrameBuilder<'_> {
             program: &shaders::DISPLACEMENT_PS,
             blend: Blend::Replace,
             place,
-            textures: texture.map(|texture| (3, texture)).into_iter().collect(),
-            slots: vec![(5, slot)],
+            textures: InlineList::from_iter(texture.map(|texture| (3, texture))),
+            slots: InlineList::from_iter([(5, slot)]),
+            area,
         }));
         Some(Picture { surface, origin: [area.left, area.top], size, scale: 1.0 })
     }
@@ -1319,13 +1747,20 @@ impl FrameBuilder<'_> {
         if let Some(element) = field.single() {
             return Some((FieldInput::inline(element, matrix)?, None));
         }
-        let texture = self.field_texture(field, matrix, area)?;
-        let edges = area.own_edges();
+        let (scale_x, scale_y) = matrix.axis_scales();
+        let pad = if field.gaussian_radius > 0.0 {
+            (blur_reach(field.gaussian_radius) * scale_x.max(scale_y)).ceil() as i32
+        } else {
+            0
+        };
+        let tex_area = area.outset(pad);
+        let texture = self.field_texture(field, matrix, tex_area)?;
+        let edges = tex_area.own_edges();
         let input = FieldInput {
             atlas_rect: edges,
             sample_rect: edges,
-            frame_min: area.origin(),
-            frame_max: [area.right as f32, area.bottom as f32],
+            frame_min: tex_area.origin(),
+            frame_max: [tex_area.right as f32, tex_area.bottom as f32],
             present: 1,
             ..Default::default()
         };
@@ -1348,8 +1783,9 @@ impl FrameBuilder<'_> {
                 program,
                 blend: Blend::Replace,
                 place,
-                textures: source.map(|source| (0, source)).into_iter().collect(),
-                slots: slot.into_iter().collect(),
+                textures: InlineList::from_iter(source.map(|source| (0, source))),
+                slots: InlineList::from_iter(slot),
+                area,
             }));
             surface
         };
@@ -1397,20 +1833,24 @@ impl FrameBuilder<'_> {
         };
         let slot = self.frame.slot(HighlightInput::new(&light, input, layer.effect_offset(), field.is_uneven()));
         let quad = self.frame.slot(surface_input);
+        let target = self.target();
         self.touch(area);
-        let mut textures: Vec<_> = texture.map(|texture| (5, texture)).into_iter().collect();
-        textures.extend(behind.map(|behind| (0, behind.surface)));
+        let mut textures = InlineList::from_iter(texture.map(|texture| (5, texture)));
+        if let Some(behind) = behind {
+            textures.push((0, behind.surface));
+        }
         self.frame.commands.push(Command::Quad(Quad {
-            target: self.target(),
+            target,
             program: if vibrancy.is_some() { &shaders::HIGHLIGHT_PS } else { &shaders::LIGHT_PS },
             blend: Blend::Mode(CompositingMode::SourceOver),
             place: quad,
             textures,
-            slots: vec![(3, quad), (4, slot)],
+            slots: InlineList::from_iter([(3, quad), (4, slot)]),
+            area,
         }));
     }
 
-    fn glass(&mut self, layer: &BackdropLayer, matrix: Affine, place: Place, inputs: &GlassInputs, shape: &SdfLayer) {
+    fn glass(&mut self, layer: &BackdropLayer, matrix: Affine, place: Place, stage: GlassStage, shape: &SdfLayer) {
         let Some(from_root) = layer.placement_in_root().inverse() else { return };
         let window = matrix.after(from_root).after(shape.placement_in_root());
         let field = Field::new(shape);
@@ -1427,9 +1867,16 @@ impl FrameBuilder<'_> {
         });
         let covered = match single {
             Some((element, to_window)) => {
-                to_window.bounding_box(place_element(&mut draw, element, inputs, field.outer))
+                let covered = match stage {
+                    GlassStage::Background(inputs) => place_lit_element(&mut draw, element, inputs, field.outer),
+                    GlassStage::Foreground(_) => place_element(&mut draw, element, 0.0),
+                };
+                to_window.bounding_box(covered)
             }
-            None => matrix.bounding_box(inputs.covered(layer.bounds())),
+            None => matrix.bounding_box(match stage {
+                GlassStage::Background(inputs) => inputs.covered(layer.bounds()),
+                GlassStage::Foreground(_) => layer.bounds(),
+            }),
         };
         let seen = Area::around(covered).intersection(place.cull).intersection(self.window);
         if seen.is_empty() {
@@ -1437,10 +1884,18 @@ impl FrameBuilder<'_> {
         }
 
         // What lies further away than the margin is never read.
-        let around = seen.outset((layer.margin() * largest).ceil().clamp(0.0, 4096.0) as i32);
-        let region = matrix.bounding_box(layer.bounds().outset(layer.margin())).intersection(around.rect());
+        let margin = match stage {
+            GlassStage::Background(_) => layer.margin(),
+            GlassStage::Foreground(inputs) => inputs.outset(),
+        };
+        let around = seen.outset((margin * largest).ceil().clamp(0.0, 4096.0) as i32);
+        let read = matrix.bounding_box(layer.bounds().outset(margin));
+        let region = read.intersection(around.rect());
         let Some(picture) = self.capture(region, layer.scale(), true) else { return };
-        let radii = inputs.blur_radii();
+        let radii = match stage {
+            GlassStage::Background(inputs) => inputs.blur_radii(),
+            GlassStage::Foreground(_) => BlurRadii { smallest: 0.0, largest: 0.0, fill: false },
+        };
         let to_texels = largest * picture.scale;
         let radii =
             BlurRadii { smallest: radii.smallest * to_texels, largest: radii.largest * to_texels, fill: radii.fill };
@@ -1475,16 +1930,21 @@ impl FrameBuilder<'_> {
         draw.clip_count = place.clips.count;
 
         let source_space = SourceSpace { scale: per_pixel as f32, size: size.map(|side| side as f32) };
-        let mut textures = vec![(0, source)];
-        let (shape_space, programs) = match single {
+        let mut textures = InlineList::from_iter([(0, source)]);
+        let space = match single {
             Some((element, _)) => {
                 let Some(input) = FieldInput::inline(element, window) else { return };
                 draw.field = input;
-                (ShapeSpace::Element(element.placement), &shaders::GLASS_BACKGROUND_ELEMENT_PS)
+                ShapeSpace::Element(element.placement)
             }
             None => {
-                let shifts = inputs.shadow_offset.x.abs().max(inputs.shadow_offset.y.abs());
-                let shifts = shifts.max(inputs.ring_offset.abs()) + blur_reach(field.gaussian_radius);
+                let shifts = match stage {
+                    GlassStage::Background(inputs) => {
+                        let shadow = inputs.shadow_offset;
+                        shadow.x.abs().max(shadow.y.abs()).max(inputs.ring_offset.abs())
+                    }
+                    GlassStage::Foreground(_) => 0.0,
+                } + blur_reach(field.gaussian_radius);
                 let area = seen.outset((shifts * largest).ceil() as i32 + 1);
                 let Some(texture) = self.field_texture(&field, window, area) else { return };
                 let full = self.frame.surfaces[texture].size.map(|v| v as f32);
@@ -1497,29 +1957,66 @@ impl FrameBuilder<'_> {
                     (area.height() as f32 - 0.5) / full[1],
                 ];
                 textures.push((1, texture));
-                (ShapeSpace::Texture(full), &shaders::GLASS_BACKGROUND_FIELD_PS)
+                ShapeSpace::Texture(full)
             }
         };
-        let packed = pack(inputs, window, source_space, shape_space);
+        let on_element = matches!(space, ShapeSpace::Element(_));
+        let (program, mut slots) = match stage {
+            GlassStage::Background(inputs) => {
+                let packed = pack(inputs, window, source_space, space);
+                let programs = if on_element {
+                    &shaders::GLASS_BACKGROUND_ELEMENT_PS
+                } else {
+                    &shaders::GLASS_BACKGROUND_FIELD_PS
+                };
+                let slots = InlineList::from_iter([
+                    (4, self.frame.slot(packed.uniforms)),
+                    (5, self.frame.slot(packed.extension)),
+                ]);
+                (&programs[packed.variant], slots)
+            }
+            GlassStage::Foreground(inputs) => {
+                // The shader measures a move to the side in heights and one up in widths, so the
+                // split of the colours depends on the size of IPR's picture. This is that size.
+                let own = [read.size.width, read.size.height].map(|side| (side.ceil() as u32).next_multiple_of(64));
+                let to_own: [f32; 2] = std::array::from_fn(|i| source_space.size[i] / own[i] as f32);
+                let [x, y, left, top] = draw.source_map;
+                draw.source_map = [x * to_own[0], y * to_own[1], left * to_own[0], top * to_own[1]];
+                draw.source_texture_map = [1.0 / to_own[0], 1.0 / to_own[1], 0.0, 0.0];
+                let own = SourceSpace { size: own.map(|side| side as f32), ..source_space };
+                let slots = InlineList::from_iter([(7, self.frame.slot(pack_foreground(inputs, window, own)))]);
+                let program = if on_element {
+                    &shaders::GLASS_FOREGROUND_ELEMENT_PS
+                } else {
+                    &shaders::GLASS_FOREGROUND_FIELD_PS
+                };
+                (program, slots)
+            }
+        };
+        let target = self.target();
         self.touch(seen);
         let quad = self.quad_place(seen);
-        let slots = vec![
-            (4, self.frame.slot(packed.uniforms)),
-            (5, self.frame.slot(packed.extension)),
-            (6, self.frame.slot(draw)),
-        ];
+        slots.push((6, self.frame.slot(draw)));
         self.frame.commands.push(Command::Quad(Quad {
-            target: self.target(),
-            program: &programs[packed.variant],
+            target,
+            program,
             blend: Blend::Mode(CompositingMode::SourceOver),
             place: quad,
             textures,
             slots,
+            area: seen,
         }));
     }
 }
 
 const OPAQUE: [f32; 4] = [1.0; 4];
+
+/// The two draws of one glass, which read what is behind it in the same way.
+#[derive(Clone, Copy)]
+enum GlassStage<'a> {
+    Background(&'a GlassInputs),
+    Foreground(&'a ForegroundInputs),
+}
 
 struct Chain {
     surface: SurfaceId,
@@ -1601,7 +2098,7 @@ fn filter_reach(filter: &Filter) -> f64 {
 
 /// The pixels around the shapes of a field, `reach` points further than their edges.
 fn field_area(field: &Field, matrix: Affine, reach: f64) -> Area {
-    let reach = reach + 0.25 * field.smoothness;
+    let reach = reach + 0.25 * field.smoothness + 0.5 * field.gaussian_radius;
     let mut area = Rect::default();
     for element in &field.elements {
         let half = element.half_size.map(|v| v / element.scale + reach / element.scale);
@@ -1609,6 +2106,31 @@ fn field_area(field: &Field, matrix: Affine, reach: f64) -> Area {
         area = area.union(matrix.after(element.placement).bounding_box(own));
     }
     if area.is_empty() { Area::default() } else { Area::around(area).outset(1) }
+}
+
+fn has_rounded_corners(radii: CornerRadii) -> bool {
+    radii.top_left > 0.0 || radii.top_right > 0.0 || radii.bottom_left > 0.0 || radii.bottom_right > 0.0
+}
+
+/// Whether an `isolates(true)` layer actually needs an offscreen render target.
+/// Keeping isolation for rounded clips with >=2 drawn parts preserves corner-AA seam behavior.
+fn needs_isolation(layer: &Layer) -> bool {
+    if layer.hidden() || layer.opacity() <= 0.0 {
+        return false;
+    }
+    if matches!(layer.role(), LayerRole::Backdrop(_) | LayerRole::Portal(_)) {
+        return true;
+    }
+    if layer.compositing_mode() != CompositingMode::SourceOver {
+        return true;
+    }
+    if layer.with_filters(|filters| filters.iter().any(|f| matches!(f, Filter::VibrantColorMatrix { .. }))) {
+        return true;
+    }
+    if layer.masks_to_bounds() && has_rounded_corners(layer.corner_radii()) && drawn_parts(layer, 2) >= 2 {
+        return true;
+    }
+    layer.with_sublayers(|sublayers| sublayers.iter().any(|sub| sub.draws_in_parent() && needs_isolation(sub)))
 }
 
 /// The light a layer consists of, with its place in the layer.
@@ -1620,24 +2142,20 @@ fn only_light(layer: &Layer) -> Option<(SdfLayer, Highlight, Affine)> {
     if !matches!(layer.role(), LayerRole::Plain) || drawn_own(layer) || layer.masks_to_bounds() {
         return None;
     }
-    let sublayers = layer.sublayers();
-    let [only] = &sublayers[..] else { return None };
-    if only.hidden()
-        || !only.draws_in_parent()
-        || only.opacity() != 1.0
-        || only.mask().is_some()
-        || !only.filters().is_empty()
-    {
-        return None;
-    }
-    let (field, light, inner) = only_light(only)?;
-    Some((field, light, only.placement().after(inner)))
+    layer.with_sublayers(|sublayers| {
+        let [only] = sublayers else { return None };
+        if only.hidden() || !only.draws_in_parent() || only.opacity() != 1.0 || only.has_mask() || only.has_filters() {
+            return None;
+        }
+        let (field, light, inner) = only_light(only)?;
+        Some((field, light, only.placement().after(inner)))
+    })
 }
 
 fn drawn_own(layer: &Layer) -> bool {
     layer.background().alpha > 0.0
         || (layer.shadow().opacity > 0.0 && layer.shadow().color.alpha > 0.0)
-        || !matches!(layer.contents(), Contents::None)
+        || layer.has_contents()
 }
 
 /// How many things a layer draws that could overlap, counted up to `limit`.
@@ -1654,14 +2172,18 @@ fn drawn_parts(layer: &Layer, limit: u32) -> u32 {
     let mut parts = u32::from(layer.background().alpha > 0.0)
         + u32::from(layer.shadow().opacity > 0.0 && layer.shadow().color.alpha > 0.0)
         // Glyphs of one text do not overlap in a way that shows.
-        + u32::from(!matches!(layer.contents(), Contents::None));
-    for sublayer in layer.sublayers() {
-        if parts >= limit {
-            break;
-        }
-        if sublayer.draws_in_parent() {
-            parts += drawn_parts(&sublayer, limit - parts);
-        }
+        + u32::from(layer.has_contents());
+    if parts < limit {
+        layer.with_sublayers(|sublayers| {
+            for sublayer in sublayers {
+                if parts >= limit {
+                    break;
+                }
+                if sublayer.draws_in_parent() {
+                    parts += drawn_parts(sublayer, limit - parts);
+                }
+            }
+        });
     }
     parts
 }
@@ -1688,12 +2210,11 @@ fn corner_blends(radii: CornerRadii, size: Size) -> [[f32; 4]; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::Color;
     use crate::layer::SdfElementLayer;
 
     fn draws(root: &Layer) -> Frame {
         let visible = Area { left: 0, top: 0, right: 400, bottom: 300 };
-        build(root, Affine::IDENTITY, [400, 300], visible, 1.0, &mut |_, _| None)
+        build(root, Affine::IDENTITY, [400, 300], visible, 1.0, None, None, 1.0, &mut |_, _, _| None)
     }
 
     fn filled(frame: Rect) -> Layer {

@@ -425,7 +425,7 @@ fn evaluateFaceLayer(surface: GlassSurfaceSample) -> vec4f {
 
     if (enableControls && glassExtension.blurFillEnabled != 0u) {
         let fillLod = blurRadiusToMipLevel(background.blurFillBlurRadius);
-        let delta = fillLod * surface.quarterTexel;
+        let delta = fillLod * (0.25 / vec2f(textureDimensions(source)));
         let fillAvg = 0.5 * (
             sampleBackdropLevel(surface.sourceUV + delta, fillLod, surface.sourceClamp) +
             sampleBackdropLevel(surface.sourceUV - delta, fillLod, surface.sourceClamp)
@@ -567,7 +567,6 @@ fn buildSurfaceSample(
 ) -> GlassSurfaceSample {
     let m = background.displacementMatrix;
     let displacementAxis = vec2f(dot(gradient, m.xy), dot(gradient, m.zw));
-    let quarterTexel = 0.25 / vec2f(textureDimensions(source));
     return GlassSurfaceSample(
         sourceUV,
         shadowField,
@@ -578,10 +577,121 @@ fn buildSurfaceSample(
         coverage,
         shapeWeight,
         displacementAxis,
-        quarterTexel,
+        vec2f(0.0),
         glassDraw.sourceClamp,
         glassDraw.edrScale
     );
+}
+
+struct GlassFastResult {
+    hit: bool,
+    color: vec4f,
+}
+
+fn shadeGlassInteriorFast(p: vec2f) -> vec4f {
+    let sourceUV = p * glassDraw.sourceMap.xy + glassDraw.sourceMap.zw;
+    let uniformRadius = background.blurAlpha0 * background.blurRadius;
+    var primarySample = sampleBackdropLevel(sourceUV, blurRadiusToMipLevel(uniformRadius), glassDraw.sourceClamp);
+    primarySample = vec4f(flushSmallChannels(primarySample.rgb), primarySample.a);
+    var face = vec4f(primarySample.rgb / max(primarySample.a, kGlassEpsilon), 1.0);
+    if (enableControls && glassExtension.blurFillEnabled != 0u) {
+        let fillLod = blurRadiusToMipLevel(background.blurFillBlurRadius);
+        let delta = fillLod * (0.25 / vec2f(textureDimensions(source)));
+        let fillAvg = 0.5 * (
+            sampleBackdropLevel(sourceUV + delta, fillLod, glassDraw.sourceClamp) +
+            sampleBackdropLevel(sourceUV - delta, fillLod, glassDraw.sourceClamp)
+        );
+        let fillRGB = unpremultiplyFlushed(fillAvg);
+        let darken = background.blurFillDarkenOpacity;
+        let lighten = background.blurFillLightenOpacity;
+        let blended = lighten * max(face.rgb, fillRGB) +
+            darken * min(face.rgb, fillRGB) +
+            (1.0 - darken - lighten) * face.rgb;
+        face = vec4f(mix(blended, fillRGB, vec3f(background.blurFillNormalOpacity)), 1.0);
+    }
+    if (background.faceOpacity > 0.0) {
+        let transferred = applyFaceColorTransfer(face.rgb);
+        face = vec4f(mix(face.rgb, transferred, vec3f(background.faceOpacity)), face.a);
+    }
+    return vec4f(glassDraw.edrScale * face.rgb, face.a);
+}
+
+fn glassInteriorDistanceSafe(dHi: f32, margin: f32) -> bool {
+    if (dHi >= -1.0) {
+        return false;
+    }
+    if (enableRefraction) {
+        if (background.innerRefractionAmount != 0.0 && (-dHi) * background.innerRefractionInverseHeight < 1.0) {
+            return false;
+        }
+        let ascendingKnots = background.blurDistance1 > background.blurDistance0 &&
+            background.blurDistance2 > background.blurDistance1 &&
+            background.blurDistance3 > background.blurDistance2;
+        if (background.blurRadius != 0.0 &&
+            (background.blurAlpha1 != 0.0 || background.blurAlpha2 != 0.0 || background.blurAlpha3 != 0.0) &&
+            (!ascendingKnots || dHi > background.blurDistance0)) {
+            return false;
+        }
+        if (background.refractionOpacity > 0.0) {
+            return false;
+        }
+    }
+    if (enableEffects && background.edgeBleedOpacity > 0.0) {
+        if (!(background.edgeBleedDistance1 > background.edgeBleedDistance0 && dHi <= background.edgeBleedDistance0)) {
+            return false;
+        }
+    }
+    if (enableControls) {
+        if (background.ringShadowOpacity > 0.0) {
+            return false;
+        }
+        if (background.keyFillHighlightHeight > 0.0 &&
+            glassExtension.strokeMode == 0u &&
+            (-dHi) < background.keyFillHighlightHeight + margin) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn glassBackgroundFieldTryFast(p: vec2f) -> GlassFastResult {
+    let shapeUV = p * glassDraw.shapeMap.xy + glassDraw.shapeMap.zw;
+    let shapeClamp = glassDraw.shapeClamp;
+    let field = textureSampleLevel(shape, shapeSampler, clamp(shapeUV, shapeClamp.xy, shapeClamp.zw), 0.0);
+    let fw = fwidth(field.x);
+    if (any(p < glassDraw.quad.xy - 1.0) || any(p >= glassDraw.quad.zw + 1.0)) {
+        return GlassFastResult(true, vec4f(0.0));
+    }
+    if (all(p >= glassDraw.quad.xy + 1.5) && all(p < glassDraw.quad.zw - 1.5) && field.w >= 0.999) {
+        let margin = 3.0 * max(fw, 0.5);
+        if (glassInteriorDistanceSafe(field.x + margin, margin)) {
+            return GlassFastResult(true, shadeGlassInteriorFast(p));
+        }
+    }
+    return GlassFastResult(false, vec4f(0.0));
+}
+
+fn glassBackgroundSDFTryFast(p: vec2f) -> GlassFastResult {
+    let sdfPoint = glassSDFPoint(p);
+    let fm = glassDraw.field.elementMatrix;
+    let margin = 2.0 * (0.5 * (abs(fm.x) + abs(fm.z) + abs(fm.y) + abs(fm.w)));
+    let a = abs(sdfPoint);
+    if (any(a > glassDraw.partHalfExtent + margin)) {
+        if (glassDraw.outerParts == 0 ||
+            any(sdfPoint < glassDraw.outerRect.xy - margin) ||
+            any(sdfPoint > glassDraw.outerRect.zw + margin)) {
+            return GlassFastResult(true, vec4f(0.0));
+        }
+        return GlassFastResult(false, vec4f(0.0));
+    }
+    if (all(a + margin < glassDraw.partHalfExtent)) {
+        let useBox = glassDraw.nineParts != 0 && all(a + margin < glassDraw.partInner);
+        let element = glassElement(sdfPoint, useBox, glassDraw.perCorner != 0);
+        if (glassInteriorDistanceSafe(element.x + margin, margin)) {
+            return GlassFastResult(true, shadeGlassInteriorFast(p));
+        }
+    }
+    return GlassFastResult(false, vec4f(0.0));
 }
 
 @fragment
@@ -656,6 +766,14 @@ fn sampleForegroundSource(position: vec2f) -> vec4f {
 
 // Symmetric 7-tap spectral dispersion around `center` along `offset`.
 fn sampleForegroundDispersion(center: vec2f, offset: vec2f) -> vec4f {
+    if (offset.x == 0.0 && offset.y == 0.0) {
+        let uv = center * glassDraw.sourceTextureMap.xy + glassDraw.sourceTextureMap.zw;
+        let sampleColor = textureSampleLevel(
+            source, sourceSampler, clamp(uv, glassDraw.sourceClamp.xy, glassDraw.sourceClamp.zw), 0.0
+        );
+        let straight = sampleColor.rgb / max(sampleColor.a, 1e-6);
+        return vec4f(straight, sampleColor.a);
+    }
     var accumRGB = vec3f(0.0);
     var accumAlpha = 0.0;
     for (var tap: i32 = -3; tap <= 3; tap += 1) {

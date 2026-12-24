@@ -5,7 +5,7 @@ use crate::geometry::{Affine, Point, Rect};
 use crate::layer::{CornerCurve, Layer, LayerRole, SdfEffect, SdfElementLayer, SdfLayer, SdfOperation};
 
 /// How much further than its radius a continuous corner reaches along an edge.
-const E: f64 = 1.516390;
+pub(crate) const CORNER_REACH: f64 = 1.516390;
 /// How many sigmas of a Gaussian are kept.
 pub(crate) const GAUSSIAN_REACH: f64 = 2.8;
 /// The largest distance a shape is drawn to.
@@ -14,7 +14,11 @@ const FARTHEST: f64 = 4096.0;
 /// How much of a corner has to become circular because its edge is too short. `side` is the edge's
 /// length and `radii` the sum of the radii at its two ends.
 pub(crate) fn circular_blend(side: f64, radii: f64) -> f64 {
-    if radii > 0.0 && side >= 0.0 { ((E - side / radii) / (E - 1.0)).clamp(0.0, 1.0) } else { 0.0 }
+    if radii > 0.0 && side >= 0.0 {
+        ((CORNER_REACH - side / radii) / (CORNER_REACH - 1.0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -67,13 +71,14 @@ impl Field {
         let inner = base + inner + offset.max(0.0);
 
         let mut found = Vec::new();
-        collect(layer, Affine::IDENTITY, &mut Vec::new(), &mut found);
+        let mut portals = PortalSet::None;
+        collect(layer, Affine::IDENTITY, &mut portals, &mut found);
         let blends = found.len() > 1;
         let grow_out = outer.clamp(1.0, FARTHEST);
         let grow_in = if layer.gaussian_radius() > 0.0 || blends { FARTHEST } else { inner };
 
         let mut elements: Vec<Element> = Vec::with_capacity(found.len());
-        let mut domains: Vec<Rect> = Vec::with_capacity(found.len());
+        let mut domains: Vec<Rect> = if blends { Vec::with_capacity(found.len()) } else { Vec::new() };
         for (element, placement) in found {
             let bounds = element.bounds();
             let Affine { a, b, c, d, .. } = placement;
@@ -94,11 +99,13 @@ impl Field {
                 [1.0, 1.0]
             };
             let subtracts = element.operation() == SdfOperation::Subtraction;
-            let domain = placement.bounding_box(bounds).outset(outer);
             let combine = if subtracts {
                 Combine::Subtract
-            } else if domains.iter().any(|earlier| earlier.meets(domain)) {
-                Combine::Union
+            } else if blends {
+                let domain = placement.bounding_box(bounds).outset(outer);
+                let hits = domains.iter().any(|earlier| earlier.meets(domain));
+                domains.push(domain);
+                if hits { Combine::Union } else { Combine::Write }
             } else {
                 Combine::Write
             };
@@ -115,7 +122,9 @@ impl Field {
                 combine,
                 grow: if subtracts { grow_in.clamp(1.0, FARTHEST) } else { grow_out },
             });
-            domains.push(domain);
+            if subtracts && blends {
+                domains.push(placement.bounding_box(bounds).outset(outer));
+            }
         }
         Self { elements, outer, smoothness: layer.smoothness(), gaussian_radius: layer.gaussian_radius() }
     }
@@ -148,12 +157,47 @@ impl Element {
     /// The largest corner, as long as its curve really is.
     pub fn corner_extent(&self) -> f64 {
         let largest = self.radii.iter().fold(0.0, |largest: f64, radius| largest.max(radius.abs()));
-        if self.radii.iter().any(|&radius| radius < 0.0) { largest * E } else { largest }
+        if self.radii.iter().any(|&radius| radius < 0.0) { largest * CORNER_REACH } else { largest }
+    }
+}
+
+/// Active portal IDs during recursive traversal without allocating for the common 0- or 1-portal case.
+enum PortalSet {
+    None,
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl PortalSet {
+    fn contains(&self, id: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(only) => *only == id,
+            Self::Many(ids) => ids.contains(&id),
+        }
+    }
+
+    fn push(&mut self, id: usize) {
+        match self {
+            Self::None => *self = Self::One(id),
+            Self::One(only) => *self = Self::Many(vec![*only, id]),
+            Self::Many(ids) => ids.push(id),
+        }
+    }
+
+    fn pop(&mut self) {
+        match self {
+            Self::None => {}
+            Self::One(_) => *self = Self::None,
+            Self::Many(ids) => {
+                ids.pop();
+            }
+        }
     }
 }
 
 /// Finds the elements in drawing order, following portals to their source.
-fn collect(parent: &Layer, placement: Affine, portals: &mut Vec<usize>, found: &mut Vec<(SdfElementLayer, Affine)>) {
+fn collect(parent: &Layer, placement: Affine, portals: &mut PortalSet, found: &mut Vec<(SdfElementLayer, Affine)>) {
     for layer in parent.sublayers() {
         collect_layer(&layer, placement.after(layer.placement()), portals, found);
     }
@@ -162,7 +206,7 @@ fn collect(parent: &Layer, placement: Affine, portals: &mut Vec<usize>, found: &
 fn collect_layer(
     layer: &Layer,
     placement: Affine,
-    portals: &mut Vec<usize>,
+    portals: &mut PortalSet,
     found: &mut Vec<(SdfElementLayer, Affine)>,
 ) {
     match layer.role() {
@@ -172,7 +216,7 @@ fn collect_layer(
         }
         LayerRole::Portal(portal) => {
             // A portal met again inside its own source would never end.
-            if let Some(source) = portal.source().filter(|_| !portals.contains(&layer.id())) {
+            if let Some(source) = portal.source().filter(|_| !portals.contains(layer.id())) {
                 portals.push(layer.id());
                 let inner = placement.after(portal.source_placement(&source));
                 collect_layer(&source, inner, portals, found);

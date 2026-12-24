@@ -2,7 +2,7 @@
 //! GlassBackgroundRender.cpp and VariableBlurRender.cpp (MIT, Copyright (c) 2026 ktiays).
 
 use crate::color::{Color, ColorMatrix};
-use crate::field::{FieldInput, GAUSSIAN_REACH, lobe_bias};
+use crate::field::{Element, FieldInput, GAUSSIAN_REACH, lobe_bias};
 use crate::geometry::{Affine, Point, Rect, point};
 
 /// Blur radii are given in points and read from the chain this much wider.
@@ -52,6 +52,22 @@ pub struct GlassInputs {
     pub light_amount: f64,
     pub light_offset: f64,
     pub light_color_bias: f64,
+}
+
+/// What glass does to its own edge once it is drawn. Lengths are points, distances are negative
+/// inside the shape, angles are radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ForegroundInputs {
+    pub refraction_amount: f64,
+    pub refraction_height: f64,
+    pub refraction_offset: f64,
+    pub aberration_amount: f64,
+    pub aberration_height: f64,
+    pub aberration_offset: f64,
+    pub aberration_angle: f64,
+    pub edge_distances: [f64; 2],
+    /// How much of the picture below shows through at the two distances.
+    pub edge_opacities: [f64; 2],
 }
 
 /// Maps black and white to new luminances and scales the colour around them.
@@ -173,40 +189,32 @@ fn gaussian_expansion(amount: f64) -> f64 {
 
 /// Luminance mapped from black..white, chroma scaled, then `fill` laid over the result.
 fn transfer_matrix(transfer: Transfer, fill: Color) -> ColorMatrix {
-    #[rustfmt::skip]
-    const TO_YCC: ColorMatrix = ColorMatrix([
-        0.2126, 0.7152, 0.0722, 0.0, 0.0,
-        -0.1146, -0.3854, 0.5, 0.0, 0.5,
-        0.5, -0.4542, -0.0458, 0.0, 0.5,
-        0.0, 0.0, 0.0, 1.0, 0.0,
-    ]);
-    #[rustfmt::skip]
-    const FROM_YCC: ColorMatrix = ColorMatrix([
-        1.0, 0.0, 1.5748, 0.0, -0.7874,
-        1.0, -0.187324, -0.468124, 0.0, 0.327724,
-        1.0, 1.8556, 0.0, 0.0, -0.9278,
-        0.0, 0.0, 0.0, 1.0, 0.0,
-    ]);
+    let keep = 1.0 - fill.alpha;
+    let [red, green, blue, alpha] = fill.premultiplied(1.0);
     let (white, black) = (transfer.white as f32, transfer.black as f32);
     let saturation = transfer.saturation as f32;
-    let offset = 0.5 - 0.5 * saturation;
-    #[rustfmt::skip]
-    let map = ColorMatrix([
-        white - black, 0.0, 0.0, 0.0, black,
-        0.0, saturation, 0.0, 0.0, offset,
-        0.0, 0.0, saturation, 0.0, offset,
-        0.0, 0.0, 0.0, 1.0, 0.0,
-    ]);
-    let mut matrix = FROM_YCC.after(map).after(TO_YCC);
-    for value in &mut matrix.0 {
-        *value *= 1.0 - fill.alpha;
+    if white == 1.0 && black == 0.0 && saturation == 1.0 {
+        #[rustfmt::skip]
+        return ColorMatrix([
+            keep, 0.0, 0.0, 0.0, red,
+            0.0, keep, 0.0, 0.0, green,
+            0.0, 0.0, keep, 0.0, blue,
+            0.0, 0.0, 0.0, keep + alpha, 0.0,
+        ]);
     }
-    let [red, green, blue, alpha] = fill.premultiplied(1.0);
-    matrix.0[4] += red;
-    matrix.0[9] += green;
-    matrix.0[14] += blue;
-    matrix.0[18] += alpha;
-    matrix
+    // Exact Rec.709 expansion of FROM_YCC * map * TO_YCC:
+    // out = saturation * rgb + ((white - black) - saturation) * dot(LUMA, rgb) + black.
+    let k = (white - black) - saturation;
+    let (kr, kg, kb) = (k * 0.2126 * keep, k * 0.7152 * keep, k * 0.0722 * keep);
+    let s = saturation * keep;
+    let bias = black * keep;
+    #[rustfmt::skip]
+    return ColorMatrix([
+        kr + s, kg, kb, 0.0, bias + red,
+        kr, kg + s, kb, 0.0, bias + green,
+        kr, kg, kb + s, 0.0, bias + blue,
+        0.0, 0.0, 0.0, keep + alpha, 0.0,
+    ]);
 }
 
 /// Rounds to the nearest half-precision number.
@@ -343,6 +351,14 @@ pub(crate) struct SourceSpace {
     pub size: [f32; 2],
 }
 
+impl SourceSpace {
+    /// Moves of a point of the field to moves in the source, both in parts of its size.
+    fn displacement(self, window: Affine) -> [f32; 4] {
+        let (across, down) = (self.scale / self.size[0], self.scale / self.size[1]);
+        [window.a as f32 * across, window.c as f32 * across, window.b as f32 * down, window.d as f32 * down]
+    }
+}
+
 pub(crate) struct Packed {
     pub uniforms: GlassUniforms,
     pub extension: GlassExtension,
@@ -370,8 +386,6 @@ pub(crate) fn pack(inputs: &GlassInputs, window: Affine, source: SourceSpace, sh
     };
     let negated = |offset: Point| [-offset.x as f32, -offset.y as f32];
     let radius = source.scale * RADIUS_SCALE as f32 * largest_scale;
-    let across = source.scale / source.size[0];
-    let down = source.scale / source.size[1];
     let [o0, o1, o2, o3] = inputs.blur_opacities.map(|v| v as f32);
 
     let clamped = |value: f64| value.clamp(0.0, 1.0) as f32;
@@ -385,12 +399,7 @@ pub(crate) fn pack(inputs: &GlassInputs, window: Affine, source: SourceSpace, sh
     let light_height = if lit { inputs.light_height as f32 } else { 0.0 };
     let light_offset = if lit { inputs.light_offset as f32 } else { 0.0 };
     let uniforms = GlassUniforms {
-        displacement: [
-            window.a as f32 * across,
-            window.c as f32 * across,
-            window.b as f32 * down,
-            window.d as f32 * down,
-        ],
+        displacement: source.displacement(window),
         inner_refraction: [inputs.inner_refraction_amount as f32, (1.0 / inputs.inner_refraction_height) as f32],
         outer_refraction: [inputs.outer_refraction_amount as f32, (1.0 / inputs.outer_refraction_height) as f32],
         refraction_distances: inputs.refraction_distances.map(|v| v as f32),
@@ -401,12 +410,21 @@ pub(crate) fn pack(inputs: &GlassInputs, window: Affine, source: SourceSpace, sh
         shadow_offset: negated(shadow_offset),
         shadow_blur_radius: 0.0,
         shadow_inverse_radius: (1.0 / inputs.shadow_radius) as f32,
-        face_matrix: packed_rows(&transfer_matrix(inputs.face_transfer, inputs.face_fill)),
-        bleed_matrix: packed_rows(&transfer_matrix(inputs.bleed_transfer, Color::CLEAR)),
-        shadow_matrix: packed_rows(&transfer_matrix(
-            Transfer { white: 1.0, black: 0.0, saturation: 1.0 },
-            inputs.shadow_color,
-        )),
+        face_matrix: if clamped(inputs.face_opacity) > 0.0 {
+            packed_rows(&transfer_matrix(inputs.face_transfer, inputs.face_fill))
+        } else {
+            [0; 6]
+        },
+        bleed_matrix: if clamped(inputs.bleed_opacity) > 0.0 {
+            packed_rows(&transfer_matrix(inputs.bleed_transfer, Color::CLEAR))
+        } else {
+            [0; 6]
+        },
+        shadow_matrix: {
+            // `shadowContribution` is patched false in `uiui_shaders/build.rs`, so only the bias column is read.
+            let [red, green, blue, _] = inputs.shadow_color.premultiplied(1.0);
+            [0, half(red) << 16, 0, half(green) << 16, 0, half(blue) << 16]
+        },
         shadow_contribution: 0.0,
         shadow_face_opacity: inputs.shadow_color.alpha,
         blur_alphas: [o0, o0 - o1, o1 - o2, o2 - o3],
@@ -461,32 +479,78 @@ pub(crate) fn pack(inputs: &GlassInputs, window: Affine, source: SourceSpace, sh
     }
 }
 
+impl ForegroundInputs {
+    /// Without any bend it draws what is there already.
+    pub(crate) fn is_visible(&self) -> bool {
+        self.refraction_amount != 0.0 || self.aberration_amount != 0.0
+    }
+
+    pub(crate) fn outset(&self) -> f64 {
+        self.refraction_amount.abs().max(self.aberration_amount.abs())
+    }
+}
+
+/// The word layout of `GlassForegroundUniforms`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ForegroundUniforms {
+    displacement: [f32; 4],
+    refraction_amount: f32,
+    inverse_refraction_height: f32,
+    refraction_offset: f32,
+    aberration_amount: f32,
+    inverse_aberration_height: f32,
+    aberration_offset: f32,
+    aberration_direction: [f32; 2],
+    edge_distances: [f32; 2],
+    edge_opacities: [f32; 2],
+    refraction_direction: [f32; 2],
+}
+
+/// `window` maps the field's points to window pixels.
+pub(crate) fn pack_foreground(inputs: &ForegroundInputs, window: Affine, source: SourceSpace) -> ForegroundUniforms {
+    ForegroundUniforms {
+        displacement: source.displacement(window),
+        refraction_amount: inputs.refraction_amount as f32,
+        inverse_refraction_height: (1.0 / inputs.refraction_height) as f32,
+        refraction_offset: inputs.refraction_offset as f32,
+        aberration_amount: inputs.aberration_amount as f32,
+        inverse_aberration_height: (1.0 / inputs.aberration_height) as f32,
+        aberration_offset: inputs.aberration_offset as f32,
+        aberration_direction: [inputs.aberration_angle.cos() as f32, inputs.aberration_angle.sin() as f32],
+        edge_distances: inputs.edge_distances.map(|v| v as f32),
+        edge_opacities: inputs.edge_opacities.map(|v| v.clamp(0.0, 1.0) as f32),
+        refraction_direction: [1.0, 0.0],
+    }
+}
+
 /// The part of a glass's draw that its one shape decides. `grow` is how far its light reaches out.
-pub(crate) fn place_element(
-    draw: &mut GlassDraw,
-    element: &crate::field::Element,
-    inputs: &GlassInputs,
-    outer: f64,
-) -> Rect {
-    let grow = (-inputs.light_offset).min(outer);
+pub(crate) fn place_element(draw: &mut GlassDraw, element: &Element, grow: f64) -> Rect {
     let half = [element.half_size[0] + grow, element.half_size[1] + grow];
     let reach = element.corner_extent() + grow;
     draw.part_half_extent = half.map(|v| v as f32);
     draw.nine_parts = (reach < half[0].max(half[1])).into();
     draw.part_inner = half.map(|v| (v - reach.min(v)) as f32);
     draw.draws_center = 1;
-    draw.outer_parts = 1;
     draw.per_corner = element.per_corner.into();
+    shape_of(element).outset(grow)
+}
 
-    let shape =
-        Rect::from_edges(-element.half_size[0], -element.half_size[1], element.half_size[0], element.half_size[1]);
+fn shape_of(element: &Element) -> Rect {
+    Rect::from_edges(-element.half_size[0], -element.half_size[1], element.half_size[0], element.half_size[1])
+}
+
+/// Like [`place_element`], for glass that also draws light and shadows around its shape.
+pub(crate) fn place_lit_element(draw: &mut GlassDraw, element: &Element, inputs: &GlassInputs, outer: f64) -> Rect {
+    let grown = place_element(draw, element, (-inputs.light_offset).min(outer));
+    draw.outer_parts = 1;
+    let shape = shape_of(element);
     let inverse = Affine { tx: 0.0, ty: 0.0, ..element.placement }.inverse().unwrap_or(Affine::IDENTITY);
     let moved = |offset: Point| {
         let offset = inverse.apply(offset);
         point(offset.x * element.scale, offset.y * element.scale)
     };
-    let mut covered =
-        shape.outset(grow).union(shape.outset(2.0 * inputs.shadow_radius).offset(moved(inputs.shadow_offset)));
+    let mut covered = grown.union(shape.outset(2.0 * inputs.shadow_radius).offset(moved(inputs.shadow_offset)));
     if inputs.ring_mask < 1.0 && inputs.ring_reach() > 0.0 {
         covered = covered.union(shape.outset(inputs.ring_reach()).offset(moved(point(0.0, inputs.ring_offset))));
     }
@@ -560,6 +624,7 @@ mod tests {
         assert_eq!(size_of::<GlassUniforms>(), 80 * 4);
         assert_eq!(size_of::<GlassExtension>(), 10 * 4);
         assert_eq!(size_of::<GlassDraw>(), 76 * 4);
+        assert_eq!(size_of::<ForegroundUniforms>(), 18 * 4);
     }
 
     #[test]

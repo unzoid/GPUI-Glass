@@ -41,17 +41,26 @@ fn sdfCorner(p: vec2f, halfSize: vec2f, radius: f32, blend: vec2f) -> vec3f {
     let extent = absRadius * kSDFCornerExpansion;
     let inset = mix(extent, absRadius, max(blend.x, blend.y));
     let q = p - halfSize + inset;
-    let u = abs(max(vec2f(0.0), (p - halfSize + extent) / extent));
-    let magnitude = length(u);
-    let hi = max(u.x, u.y);
-    let lo = min(u.x, u.y);
-    let t = select(0.0, saturate(lo / hi), hi > 0.0);
-    let continuous = magnitude + 1.0 - 1.0 / (1.0 - t * t * saturate(magnitude) * sdfCornerQuartic(t));
-    let circular = sdfCornerCircularRadius(u);
-    let alongX = mix(continuous, circular, blend.x);
-    let alongY = mix(continuous, circular, blend.y);
-    let axisSign = select(-1.0, 1.0, u.y > u.x);
-    let contourOffset = mix(alongX, alongY, saturate(0.5 - axisSign + axisSign * t)) - 1.0;
+    let d = p - halfSize + extent;
+    var contourOffset: f32;
+    if (min(d.x, d.y) <= 0.0) {
+        let umax = max(0.0, max(d.x, d.y) / extent);
+        let circular = max(umax, kSDFCornerCircularOffset);
+        let axisBlend = select(blend.y, blend.x, d.y > 0.0);
+        contourOffset = mix(umax, circular, axisBlend) - 1.0;
+    } else {
+        let u = d / extent;
+        let magnitude = length(u);
+        let hi = max(u.x, u.y);
+        let lo = min(u.x, u.y);
+        let t = select(0.0, saturate(lo / hi), hi > 0.0);
+        let continuous = magnitude + 1.0 - 1.0 / (1.0 - t * t * saturate(magnitude) * sdfCornerQuartic(t));
+        let circular = sdfCornerCircularRadius(u);
+        let alongX = mix(continuous, circular, blend.x);
+        let alongY = mix(continuous, circular, blend.y);
+        let axisSign = select(-1.0, 1.0, u.y > u.x);
+        contourOffset = mix(alongX, alongY, saturate(0.5 - axisSign + axisSign * t)) - 1.0;
+    }
 
     let outside = max(vec2f(0.0), q);
     let squared = dot(outside, outside);
@@ -122,11 +131,14 @@ fn sdfElementTexel(
     } else {
         shape = sdfPerCornerShape(p, halfSize, radii);
     }
-    let ellipse = vec2f(p.x, halfSize.x * p.y / halfSize.y);
-    let ellipseSquared = dot(ellipse, ellipse);
-    let radial = select(shape.yz, ellipse / sqrt(ellipseSquared), ellipseSquared > 0.0);
-    let mixed = mix(shape.yz, radial, ovalization);
-    let normalized = mixed / sqrt(dot(mixed, mixed));
+    var normalized = shape.yz;
+    if (ovalization != 0.0) {
+        let ellipse = vec2f(p.x, halfSize.x * p.y / halfSize.y);
+        let ellipseSquared = dot(ellipse, ellipse);
+        let radial = select(shape.yz, ellipse / sqrt(ellipseSquared), ellipseSquared > 0.0);
+        let mixed = mix(shape.yz, radial, ovalization);
+        normalized = mixed / sqrt(dot(mixed, mixed));
+    }
     let gradient = vec2f(dot(normalized, gradientMatrix.xy), dot(normalized, gradientMatrix.zw));
     return vec4f(shape.x, gradient, 1.0);
 }

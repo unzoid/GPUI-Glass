@@ -9,6 +9,8 @@ publish.workspace = true
 [features]
 # `--picture <file>`: draws one frame without a window.
 picture = ["gpui/test-support", "gpui_platform/test-support"]
+# `--cost <frames>`: measures what frames cost on the graphics card and the processor.
+cost = ["picture", "gpui/bench-support", "gpui_platform/bench-support"]
 
 [dependencies]
 anyhow.workspace = true

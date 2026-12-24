@@ -40,25 +40,35 @@ const fn glass(name: &'static str, entry: &'static str) -> Entry {
 const MODULES: &[Module] = &[
     Module {
         files: &["Window", "Clip", "Shape"],
-        entries: &[one("SHAPE_VS", "shape_vertex"), one("SHAPE_PS", "shape_fragment")],
+        entries: &[
+            one("SHAPE_VS", "shape_vertex"),
+            one("SHAPE_PS", "shape_fragment"),
+            one("SHAPE_INSIDE_PS", "shape_inside_fragment"),
+        ],
     },
     Module {
         files: &["Window", "Clip", "SurfaceTypes", "Surface"],
         entries: &[
             one("SURFACE_VS", "surface_vertex"),
             one("SURFACE_PS", "surface_fragment"),
+            one("SURFACE_INSIDE_PS", "surface_inside_fragment"),
+            one("ENLARGED_PS", "enlarged_fragment"),
+            one("ENLARGED_INSIDE_PS", "enlarged_inside_fragment"),
             one("BACKDROP_MATRIX_PS", "backdrop_matrix_fragment"),
+            one("BELOW_PS", "below_fragment"),
+            one("BELOW_LIGHT_PS", "light_fragment"),
             one("DOWNSAMPLE_PS", "downsample_fragment"),
             one("FIELD_BLUR_PS", "field_blur_fragment"),
+            one("GAUSSIAN_BLUR_PS", "gaussian_blur_fragment"),
             one("FIELD_RESOLVE_PS", "field_resolve_fragment"),
         ],
     },
     Module {
-        files: &["Window", "Clip", "SurfaceTypes", "ipr/SDFElement", "ipr/SDFEffect", "Highlight"],
+        files: &["Window", "Clip", "SurfaceTypes", "ipr/SDFElement", "ipr/SDFEffect", "Fine", "Highlight"],
         entries: &[one("HIGHLIGHT_PS", "highlight_fragment"), one("LIGHT_PS", "light_fragment")],
     },
     Module {
-        files: &["Window", "Clip", "ipr/Sampling", "ipr/SDFElement", "ipr/Glass"],
+        files: &["Window", "Clip", "ipr/Sampling", "ipr/SDFElement", "ipr/Glass", "Fine", "FineGlass"],
         entries: &[
             glass("GLASS_BACKGROUND_FIELD_PS", "glassBackgroundFragment"),
             glass("GLASS_BACKGROUND_ELEMENT_PS", "glassBackgroundSDFFragment"),
@@ -68,7 +78,7 @@ const MODULES: &[Module] = &[
     },
     Module { files: &["Window", "ipr/SDFElement", "Field"], entries: &[one("FIELD_PS", "field_fragment")] },
     Module {
-        files: &["Window", "ipr/SDFElement", "ipr/SDFEffect", "ipr/SDFField"],
+        files: &["Window", "ipr/SDFElement", "ipr/SDFEffect", "Fine", "ipr/SDFField"],
         entries: &[one("DISPLACEMENT_PS", "sdfGlassDisplacementFragment")],
     },
     Module {
@@ -76,14 +86,20 @@ const MODULES: &[Module] = &[
         entries: &[
             one("CHAIN_MIRROR_CS", "variableBlurMirrorCopyKernel"),
             one("CHAIN_DOWNSAMPLE_CS", "variableBlurDownsampleKernel"),
-            one("CHAIN_BLUR_PS", "variableBlurFragment"),
         ],
     },
     Module {
-        files: &["Window", "ipr/Sampling", "ipr/AnalyticImage", "ipr/ColorOperation", "ipr/Filters"],
+        files: &[
+            "Window",
+            "ipr/Sampling",
+            "ipr/AnalyticImage",
+            "ipr/ColorOperation",
+            "ipr/Filters",
+            "Fine",
+            "FineDisplacement",
+        ],
         entries: &[
             one("COLOR_MATRIX_PS", "colorMatrixFragment"),
-            one("OPACITY_PAIR_PS", "opacityPairFragment"),
             one("DISPLACEMENT_MAP_PS", "displacementMapFragment"),
             one("LUMINANCE_CURVE_PS", "luminanceCurveMapFragment"),
         ],
@@ -101,18 +117,57 @@ const PATCHES: &[(&str, &str, &str, usize)] = &[
          return glassDraw.opacity * clip_coverage(p, glassDraw.firstClip, glassDraw.clipCount);\n}",
         1,
     ),
-    ("ipr/Glass", "return shadeGlassBackground(surface);", "return shadeGlassBackground(surface) * visibility;", 2),
-    ("ipr/Glass", "glassDraw.edrScale);\n}", "glassDraw.edrScale) * visibility;\n}", 2),
-    // IPR's targets start at the window's corner, this port's anywhere.
+    // What a pixel shows is the mean of what `Fine.wgsl`'s points in it show.
     (
         "ipr/Glass",
-        "let p = position.xy;",
-        "let p = window_pixel(position);\n    let visibility = glassVisibility(p);",
-        4,
+        "@fragment\nfn glassBackgroundFragment(@builtin(position) position: vec4f) -> @location(0) vec4f {",
+        "fn glassBackgroundAt(p: vec2f, middle: vec2f) -> vec4f {",
+        1,
     ),
+    (
+        "ipr/Glass",
+        "@fragment\nfn glassBackgroundSDFFragment(@builtin(position) position: vec4f) -> @location(0) vec4f {",
+        "fn glassBackgroundSDFAt(p: vec2f, middle: vec2f) -> vec4f {",
+        1,
+    ),
+    (
+        "ipr/Glass",
+        "@fragment\nfn glassForegroundFragment(@builtin(position) position: vec4f) -> @location(0) vec4f {",
+        "fn glassForegroundAt(p: vec2f, middle: vec2f) -> vec4f {",
+        1,
+    ),
+    (
+        "ipr/Glass",
+        "@fragment\nfn glassForegroundSDFFragment(@builtin(position) position: vec4f) -> @location(0) vec4f {",
+        "fn glassForegroundSDFAt(p: vec2f, middle: vec2f) -> vec4f {",
+        1,
+    ),
+    ("ipr/Glass", "    let p = position.xy;\n", "", 4),
+    (
+        "ipr/Filters",
+        "@fragment\nfn displacementMapFragment(@builtin(position) position: vec4f) -> @location(0) vec4f {\n    \
+         let p = position.xy;",
+        "fn displacedAt(p: vec2f, middle: vec2f) -> vec4f {",
+        1,
+    ),
+    // Only the bend is averaged. What is not bent keeps every pixel as it is.
+    ("ipr/Filters", "samplePosition = p +", "samplePosition = middle +", 1),
+    ("ipr/Glass", "glassSourcePoint(p)", "glassSourcePoint(middle)", 4),
+    // `pack` in glass.rs always turns these off. What a shader never does still slows it down.
+    ("ipr/Glass", "background.aberrationAmount != 0.0", "false", 1),
+    ("ipr/Glass", "background.shadowContribution > kGlassEpsilon", "false", 1),
+    ("ipr/Glass", "background.holdingToneOpacity > 0.0", "false", 1),
+    ("ipr/Glass", "glassExtension.clampLimit > 0.0", "false", 1),
+    // Each point has its own share of the pixel, so an edge is as wide as when it was drawn at once.
+    ("ipr/Glass", " fwidth(d);", " fineWidth(d);", 1),
+    ("ipr/Glass", "max(fwidth(", "max(fineWidth(", 2),
+    ("ipr/SDFEffect", "fwidth(depth)", "fineWidth(depth)", 1),
+    // A point without light still counts in the mean of its pixel.
+    ("ipr/SDFEffect", "discard;", "return vec4f(0.0);", 4),
+    // IPR's targets start at the window's corner, this port's anywhere.
     ("ipr/SDFField", " position.xy", " window_pixel(position)", 4),
     ("ipr/VariableBlur", " position.xy", " window_pixel(position)", 1),
-    ("ipr/Filters", " position.xy", " window_pixel(position)", 8),
+    ("ipr/Filters", " position.xy", " window_pixel(position)", 7),
 ];
 
 struct Job {
@@ -131,12 +186,25 @@ fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("wgsl");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let windows = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
+    println!("cargo:rustc-check-cfg=cfg(wgsl)");
+    if !windows || env::var_os("CARGO_FEATURE_WGSL").is_some() {
+        println!("cargo:rustc-cfg=wgsl");
+    }
 
     let mut table = String::new();
     let mut jobs = Vec::new();
-    for module in MODULES {
-        translate(module, &root, &out, &mut jobs, &mut table);
+    for (index, module) in MODULES.iter().enumerate() {
+        translate(index, module, &root, &out, &mut jobs, &mut table);
     }
+    let sources: Vec<_> = (0..MODULES.len())
+        .map(|index| format!("include_str!(concat!(env!(\"OUT_DIR\"), \"/{index}.wgsl\"))"))
+        .collect();
+    writeln!(
+        table,
+        "/// The WGSL of the programs.\n#[cfg(wgsl)]\npub static MODULES: &[&str] = &[{}];",
+        sources.join(", ")
+    )
+    .unwrap();
     if windows && cfg!(windows) {
         compile(&jobs);
     } else {
@@ -147,11 +215,12 @@ fn main() {
     fs::write(out.join("programs.rs"), table).unwrap();
 }
 
-fn translate(module: &Module, root: &Path, out: &Path, jobs: &mut Vec<Job>, table: &mut String) {
+fn translate(index: usize, module: &Module, root: &Path, out: &Path, jobs: &mut Vec<Job>, table: &mut String) {
     let mut code = "diagnostic(off, derivative_uniformity);\n".to_string();
     for file in module.files {
         let path = root.join(format!("{file}.wgsl"));
-        let mut text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut text = text.replace("\r\n", "\n");
         for (_, old, new, count) in PATCHES.iter().filter(|patch| patch.0 == *file) {
             assert_eq!(text.matches(old).count(), *count, "{file} no longer has {old:?} as often");
             text = text.replace(old, new);
@@ -164,6 +233,7 @@ fn translate(module: &Module, root: &Path, out: &Path, jobs: &mut Vec<Job>, tabl
     let info = Validator::new(ValidationFlags::all(), Capabilities::all())
         .validate(&parsed)
         .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(&code)));
+    fs::write(out.join(format!("{index}.wgsl")), &code).unwrap();
 
     for entry in module.entries {
         let point = parsed
@@ -200,11 +270,20 @@ fn translate(module: &Module, root: &Path, out: &Path, jobs: &mut Vec<Job>, tabl
             ShaderStage::Fragment => "Pixel",
             _ => "Compute",
         };
+        let place = parsed.entry_points.iter().position(|point| point.name == entry.entry).unwrap();
+        let bindings = bindings(&parsed, info.get_entry_point(place));
         let programs: Vec<String> = variants
             .iter()
-            .map(|(name, _)| {
+            .map(|(name, constants)| {
+                let mut constants: Vec<_> = constants.iter().map(|(name, value)| format!("(\"{name}\", {value:?})")).collect();
+                constants.sort();
+                let wgsl = format!(
+                    "#[cfg(wgsl)] wgsl: Wgsl {{ module: {index}, entry: \"{}\", constants: &[{}], bindings: &[{bindings}] }}",
+                    entry.entry,
+                    constants.join(", ")
+                );
                 format!(
-                    "Program {{ name: \"{name}\", stage: Stage::{stage}, dxbc: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}.cso\")) }}"
+                    "Program {{ name: \"{name}\", stage: Stage::{stage}, dxbc: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}.cso\")), {wgsl} }}"
                 )
             })
             .collect();
@@ -214,6 +293,26 @@ fn translate(module: &Module, root: &Path, out: &Path, jobs: &mut Vec<Job>, tabl
         }
         .unwrap();
     }
+}
+
+/// What an entry point reads and writes, as the constants of `Binding`.
+fn bindings(module: &naga::Module, info: &naga::valid::FunctionInfo) -> String {
+    let used = module.global_variables.iter().filter(|(handle, _)| !info[*handle].is_empty());
+    let mut all: Vec<_> = used
+        .filter_map(|(_, global)| {
+            let kind = match global.space {
+                AddressSpace::Storage { .. } => "Buffer",
+                _ => match module.types[global.ty].inner {
+                    TypeInner::Sampler { .. } => "Sampler",
+                    TypeInner::Image { class: ImageClass::Storage { .. }, .. } => "Written",
+                    _ => "Texture",
+                },
+            };
+            Some((global.binding?.binding, kind))
+        })
+        .collect();
+    all.sort();
+    all.iter().map(|(number, kind)| format!("({number}, Binding::{kind})")).collect::<Vec<_>>().join(", ")
 }
 
 fn to_hlsl(

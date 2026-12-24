@@ -2,12 +2,13 @@
 
 use super::material::{Appearance, GlassMaterial, GlassVariant, highlight_vibrancy};
 use std::cell::{Cell, RefCell};
+use uiui_render::color::Color;
 use uiui_render::filter::Filter;
 use uiui_render::geometry::{CornerRadii, Rect, point, size};
 use uiui_render::layer::{BackdropLayer, CornerCurve, Layer, PortalLayer, SdfEffect, SdfElementLayer, SdfLayer};
 
-/// Room around the shapes for refraction, light and shadow.
-const MARGIN: f64 = 48.0;
+/// Room around the shapes for refraction, light, shadow, and 20pt Gaussian union.
+const MARGIN: f64 = 64.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlassShape {
@@ -15,15 +16,26 @@ pub struct GlassShape {
     /// At most half of the shorter side is used.
     pub corner_radii: CornerRadii,
     pub corner_curve: CornerCurve,
+    /// Laid over the glass, below its light.
+    pub tint: Color,
 }
 
 impl GlassShape {
     pub fn new(rect: Rect, corner_radius: f64) -> Self {
-        Self { rect, corner_radii: CornerRadii::all(corner_radius), corner_curve: CornerCurve::Continuous }
+        Self {
+            rect,
+            corner_radii: CornerRadii::all(corner_radius),
+            corner_curve: CornerCurve::Continuous,
+            tint: Color::CLEAR,
+        }
     }
 
     pub fn capsule(rect: Rect) -> Self {
         Self::new(rect, rect.size.shorter_side() / 2.0)
+    }
+
+    pub fn tint(self, tint: Color) -> Self {
+        Self { tint, ..self }
     }
 }
 
@@ -35,6 +47,8 @@ pub struct GlassGroup {
     container: Layer,
     elements: RefCell<Vec<SdfElementLayer>>,
     backdrop: BackdropLayer,
+    tints: Layer,
+    tint_layers: RefCell<Vec<Layer>>,
     highlight: Layer,
     highlight_contour: SdfLayer,
     highlight_portal: PortalLayer,
@@ -54,6 +68,8 @@ impl GlassGroup {
 
         let backdrop = BackdropLayer::new();
         layer.add_sublayer(&backdrop);
+        let tints = Layer::new();
+        layer.add_sublayer(&tints);
 
         // The highlight reads the shapes through a portal, so both always show the same ones.
         let highlight = Layer::new();
@@ -76,6 +92,8 @@ impl GlassGroup {
             container,
             elements: RefCell::default(),
             backdrop,
+            tints,
+            tint_layers: RefCell::default(),
             highlight,
             highlight_contour,
             highlight_portal,
@@ -94,9 +112,31 @@ impl GlassGroup {
 
     /// Shapes in the points of the group's layer. Empty ones are left out.
     pub fn set_shapes(&self, shapes: impl IntoIterator<Item = GlassShape>) {
-        let shapes: Vec<_> = shapes.into_iter().filter(|shape| !shape.rect.is_empty()).collect();
-        if *self.shapes.borrow() != shapes {
-            *self.shapes.borrow_mut() = shapes;
+        let mut iter = shapes.into_iter().filter(|shape| !shape.rect.is_empty());
+        let mut current = self.shapes.borrow_mut();
+        let mut index = 0;
+        let mut changed = false;
+        for shape in iter.by_ref() {
+            if current.get(index) != Some(&shape) {
+                changed = true;
+                if index < current.len() {
+                    current[index] = shape;
+                } else {
+                    current.push(shape);
+                }
+                index += 1;
+                break;
+            }
+            index += 1;
+        }
+        if changed {
+            current.truncate(index);
+            current.extend(iter);
+            drop(current);
+            self.update_geometry();
+        } else if index != current.len() {
+            current.truncate(index);
+            drop(current);
             self.update_geometry();
         }
     }
@@ -106,10 +146,14 @@ impl GlassGroup {
     }
 
     pub fn set_material(&self, material: GlassMaterial) {
-        if self.material.get() != material {
+        let previous = self.material.get();
+        if previous != material {
             self.material.set(material);
             self.apply_material();
-            self.update_geometry();
+            if previous.ovalization != material.ovalization || previous.backdrop_margin() != material.backdrop_margin()
+            {
+                self.update_geometry();
+            }
         }
     }
 
@@ -179,6 +223,31 @@ impl GlassGroup {
             element.set_corner_radii(shape.corner_radii.map(|radius| radius.clamp(0.0, most)));
             element.set_corner_curve(shape.corner_curve);
             element.set_ovalization(self.material.get().ovalization);
+        }
+        self.update_tints(&shapes);
+    }
+
+    fn update_tints(&self, shapes: &[GlassShape]) {
+        let mut layers = self.tint_layers.borrow_mut();
+        let mut count = 0;
+        for shape in shapes.iter().filter(|shape| shape.tint.alpha > 0.0) {
+            if count == layers.len() {
+                let layer = Layer::new();
+                self.tints.add_sublayer(&layer);
+                layers.push(layer);
+            }
+            let layer = &layers[count];
+            let most = shape.rect.size.shorter_side() / 2.0;
+            layer.set_frame(shape.rect);
+            layer.set_corner_radii(shape.corner_radii.map(|radius| radius.clamp(0.0, most)));
+            layer.set_corner_curve(shape.corner_curve);
+            layer.set_background(shape.tint);
+            count += 1;
+        }
+        while layers.len() > count
+            && let Some(unused) = layers.pop()
+        {
+            unused.remove_from_superlayer();
         }
     }
 }

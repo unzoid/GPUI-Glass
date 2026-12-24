@@ -1,12 +1,11 @@
 //! Runs the commands of a [`Frame`] on the Direct3D 11 device GPUI draws its window with.
 
-use crate::frame::{
-    Area, Blend, Command, Format, Frame, Quad, SLOT_WORDS, Slot, Surface, SurfaceId, TEXT_SLOT, Texture, WINDOW,
-};
-use crate::layer::{CompositingMode, ImageData};
+use crate::frame::{Area, Blend, Command, Format, Frame, Quad, SLOT_WORDS, Slot, Surface, SurfaceId, Texture, WINDOW};
+use crate::layer::{Capture, CompositingMode, ImageData};
+use crate::order::{Kind, Step, TurnList};
+use crate::{Below, Light, Take};
 use anyhow::{Context as _, Result};
 use gpui_renderer_d3d11::D3D11RenderPassContext;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::rc::{Rc, Weak};
@@ -17,42 +16,210 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::s;
+use windows::core::{Interface as _, s};
 
-thread_local! {
-    static BACKEND: RefCell<Option<Backend>> = const { RefCell::new(None) };
+/// Draws frames into the window, the first at the bottom. Pixels outside of the area that comes with a
+/// frame keep what they show.
+pub(crate) fn run(context: &D3D11RenderPassContext, frames: &[(&Frame, Area)]) -> Result<()> {
+    context.resources(|| Backend::new(&context.device, &context.device_context))?.run(context, frames)
 }
 
-/// Draws `frame` into the window. Pixels outside of `visible` keep what they show.
-pub(crate) fn run(context: &D3D11RenderPassContext, frame: &Frame, visible: Area) -> Result<()> {
-    BACKEND.with_borrow_mut(|slot| {
-        // A lost device is replaced by a new one, which knows none of the old objects.
-        if !slot.as_ref().is_some_and(|backend| backend.device == context.device) {
-            *slot = Some(Backend::new(&context.device, &context.device_context)?);
+/// Begins or ends what [`crate::capture`] does.
+pub(crate) fn run_capture(
+    context: &D3D11RenderPassContext,
+    capture: &Rc<Capture>,
+    area: Area,
+    take: Take,
+) -> Result<()> {
+    let window = Area { left: 0, top: 0, right: context.size.width.0, bottom: context.size.height.0 };
+    let held = area.intersection(window);
+    if held.is_empty() {
+        return Ok(());
+    }
+    let mut backend = context.resources(|| Backend::new(&context.device, &context.device_context))?;
+    backend.captures.retain(|captured| captured.capture.strong_count() > 0);
+    let captured = backend.captured(capture, [area.width(), area.height()])?;
+    let within = D3D11_BOX {
+        left: (held.left - area.left) as u32,
+        top: (held.top - area.top) as u32,
+        front: 0,
+        right: (held.right - area.left) as u32,
+        bottom: (held.bottom - area.top) as u32,
+        back: 1,
+    };
+    let place = D3D11_BOX {
+        left: held.left as u32,
+        top: held.top as u32,
+        right: held.right as u32,
+        bottom: held.bottom as u32,
+        ..within
+    };
+    let ends = take == Take::End;
+    let taken = if ends { &captured.picture } else { &captured.behind };
+    let (to, frame, device) = (&captured.behind, &context.render_target, &context.device_context);
+    // SAFETY: the boxes lie inside of the window and the surfaces are at least as large.
+    unsafe {
+        device.CopySubresourceRegion(taken, 0, within.left, within.top, 0, frame, 0, Some(&place));
+        if ends {
+            device.CopySubresourceRegion(frame, 0, place.left, place.top, 0, to, 0, Some(&within));
+        } else if take == Take::Clear {
+            let cleared = RECT { left: held.left, top: held.top, right: held.right, bottom: held.bottom };
+            if let Some(device1) = &backend.context1 {
+                device1.ClearView(&context.render_target_view, &[0.0; 4], Some(&[cleared]));
+            } else {
+                let device1: ID3D11DeviceContext1 = device.cast()?;
+                device1.ClearView(&context.render_target_view, &[0.0; 4], Some(&[cleared]));
+            }
         }
-        slot.as_mut().context("the backend was just made")?.run(context, frame, visible)
-    })
+    }
+    Ok(())
+}
+
+/// The surfaces of a [`Capture`].
+struct Captured {
+    capture: Weak<Capture>,
+    picture: ID3D11Texture2D,
+    picture_view: ID3D11ShaderResourceView,
+    /// What the window showed before (copy-only; needs no SRV or RTV).
+    behind: ID3D11Texture2D,
+    size: [u32; 2],
+}
+
+#[derive(Default)]
+struct Shaders {
+    vertex: HashMap<usize, ID3D11VertexShader>,
+    pixel: HashMap<usize, ID3D11PixelShader>,
+    compute: HashMap<usize, ID3D11ComputeShader>,
+}
+
+impl Shaders {
+    fn vertex_and_pixel(
+        &mut self,
+        device: &ID3D11Device,
+        vs: &'static Program,
+        ps: &'static Program,
+    ) -> Result<(&ID3D11VertexShader, &ID3D11PixelShader)> {
+        let vertex = match self.vertex.entry(vs.name.as_ptr() as usize) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut shader = None;
+                // SAFETY: the code was compiled for this stage.
+                unsafe { device.CreateVertexShader(vs.dxbc, None, Some(&mut shader)).context(vs.name)? };
+                entry.insert(made(shader)?)
+            }
+        };
+        let pixel = match self.pixel.entry(ps.name.as_ptr() as usize) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut shader = None;
+                // SAFETY: the code was compiled for this stage.
+                unsafe { device.CreatePixelShader(ps.dxbc, None, Some(&mut shader)).context(ps.name)? };
+                entry.insert(made(shader)?)
+            }
+        };
+        Ok((vertex, pixel))
+    }
+
+    fn compute(&mut self, device: &ID3D11Device, program: &'static Program) -> Result<&ID3D11ComputeShader> {
+        let key = program.name.as_ptr() as usize;
+        match self.compute.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut shader = None;
+                // SAFETY: the code was compiled for this stage.
+                unsafe { device.CreateComputeShader(program.dxbc, None, Some(&mut shader)).context(program.name)? };
+                Ok(entry.insert(made(shader)?))
+            }
+        }
+    }
 }
 
 struct Backend {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    vertex_shaders: HashMap<&'static str, ID3D11VertexShader>,
-    pixel_shaders: HashMap<&'static str, ID3D11PixelShader>,
-    compute_shaders: HashMap<&'static str, ID3D11ComputeShader>,
+    context1: Option<ID3D11DeviceContext1>,
+    shaders: Shaders,
     shape_layout: ID3D11InputLayout,
-    blends: HashMap<Blend, ID3D11BlendState>,
-    sampler: ID3D11SamplerState,
+    blends: [Option<ID3D11BlendState>; 5],
+    samplers: [Option<ID3D11SamplerState>; 11],
     raster: ID3D11RasterizerState,
     /// naga's constants for vertex indices, which start at zero here.
-    zeros: ID3D11Buffer,
+    zeros: [Option<ID3D11Buffer>; 1],
+    /// One set for every frame that is drawn at the same time.
+    tables: Vec<Tables>,
+    surfaces: Vec<Pooled>,
+    images: HashMap<usize, (Weak<ImageData>, ID3D11ShaderResourceView)>,
+    captures: Vec<Captured>,
+    /// Reusable scheduling and pool-tracking scratch buffers.
+    turns: TurnList,
+    surface_offsets: Vec<usize>,
+    last_turn: Vec<usize>,
+    places: Vec<Option<usize>>,
+    needed: Vec<(usize, SurfaceId)>,
+    below: Option<BelowPicture>,
+    /// What the shader that reads light needs to know: its quad and its target.
+    light: [Table; 2],
+}
+
+/// The last picture of a [`Below`], kept so that it is read once however much glass there is.
+struct BelowPicture {
+    of: Weak<dyn Below>,
+    count: u32,
+    is: D3D11_TEXTURE2D_DESC,
+    texture: ID3D11Texture2D,
+    view: ID3D11ShaderResourceView,
+    target: ID3D11RenderTargetView,
+}
+
+/// The data of a frame.
+#[derive(Default)]
+struct Tables {
     slots: Table,
     slot_views: Vec<ID3D11ShaderResourceView>,
     clips: Table,
     elements: Table,
     shapes: Option<(ID3D11Buffer, usize)>,
-    surfaces: Vec<Pooled>,
-    images: Vec<(Weak<ImageData>, ID3D11ShaderResourceView)>,
+    idle: u32,
+}
+
+impl Tables {
+    fn fill(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        window: &D3D11RenderPassContext,
+        frame: &Frame,
+    ) -> Result<()> {
+        let needed = size_of::<Slot>() * frame.slots.len();
+        if self.slots.reserve(device, needed)? {
+            self.slot_views.clear();
+        }
+        let buffer = self.slots.buffer.as_ref().context("the slots were reserved")?;
+        while self.slot_views.len() < frame.slots.len() {
+            let first = self.slot_views.len() * SLOT_WORDS;
+            self.slot_views.push(raw_view(device, buffer, first, SLOT_WORDS)?);
+        }
+        let target = [0.0, 0.0, window.size.width.0 as f32, window.size.height.0 as f32];
+        fill(
+            context,
+            buffer,
+            &[(0, bytes(&frame.slots)), (frame.surfaces[WINDOW].target as usize * size_of::<Slot>(), bytes(&target))],
+        )?;
+        self.clips.fill(device, context, bytes(&frame.clips))?;
+        self.elements.fill(device, context, bytes(&frame.elements))?;
+
+        let data = bytes(&frame.shapes);
+        if !data.is_empty() {
+            if !self.shapes.as_ref().is_some_and(|(_, size)| *size >= data.len()) {
+                let size = data.len().max(16 * 1024).next_power_of_two();
+                self.shapes = Some((dynamic_buffer(device, size, D3D11_BIND_VERTEX_BUFFER, false)?, size));
+            }
+            if let Some((buffer, _)) = &self.shapes {
+                fill(context, buffer, &[(0, data)])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A buffer the shaders read as raw words. It grows and is filled anew for every frame.
@@ -67,6 +234,7 @@ struct Pooled {
     format: Format,
     size: [u32; 2],
     levels: u32,
+    bytes: usize,
     texture: ID3D11Texture2D,
     all: ID3D11ShaderResourceView,
     /// Only for colours and fields.
@@ -77,6 +245,30 @@ struct Pooled {
     used: bool,
     /// Frames since it was last needed.
     idle: u32,
+}
+
+fn surface_bytes(format: Format, size: [u32; 2], levels: u32) -> usize {
+    let bpp: usize = match format {
+        Format::Color | Format::Chain => 4,
+        Format::Field => 8,
+    };
+    let mut total = 0usize;
+    for level in 0..levels.max(1) {
+        let w = (size[0] >> level).max(1) as usize;
+        let h = (size[1] >> level).max(1) as usize;
+        total += w * h * bpp;
+    }
+    total
+}
+
+fn blend_index(blend: Blend) -> usize {
+    match blend {
+        Blend::Replace => 0,
+        Blend::Under => 1,
+        Blend::Mode(CompositingMode::SourceOver) => 2,
+        Blend::Mode(CompositingMode::DestinationOut) => 3,
+        Blend::Mode(CompositingMode::DestinationIn) => 4,
+    }
 }
 
 fn bytes<T: Copy>(values: &[T]) -> &[u8] {
@@ -155,6 +347,9 @@ impl Table {
     }
 
     fn fill(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
         self.reserve(device, data.len())?;
         fill(context, self.buffer.as_ref().context("the table was reserved")?, &[(0, data)])
     }
@@ -173,6 +368,12 @@ fn blend_state(device: &ID3D11Device, blend: Blend) -> Result<ID3D11BlendState> 
     };
     match blend {
         Blend::Replace => target.BlendEnable = false.into(),
+        Blend::Under => {
+            target.SrcBlend = D3D11_BLEND_INV_DEST_ALPHA;
+            target.SrcBlendAlpha = D3D11_BLEND_INV_DEST_ALPHA;
+            target.DestBlend = D3D11_BLEND_ONE;
+            target.DestBlendAlpha = D3D11_BLEND_ONE;
+        }
         Blend::Mode(CompositingMode::SourceOver) => {}
         Blend::Mode(CompositingMode::DestinationOut) => {
             target.SrcBlend = D3D11_BLEND_ZERO;
@@ -253,6 +454,7 @@ impl Pooled {
                 format,
                 size,
                 levels,
+                bytes: surface_bytes(format, size, levels),
                 texture,
                 all: made(all)?,
                 target,
@@ -265,39 +467,18 @@ impl Pooled {
     }
 }
 
-/// Which surfaces a command needs.
-fn surfaces_of(command: &Command, mut each: impl FnMut(SurfaceId)) {
-    match command {
-        Command::Clear(surface) | Command::Copy { to: surface, .. } | Command::Shapes { target: surface, .. } => {
-            each(*surface);
-        }
-        Command::Quad(quad) => {
-            each(quad.target);
-            for (_, surface) in &quad.textures {
-                each(*surface);
-            }
-        }
-        Command::Chain { source, output, .. } => {
-            each(*source);
-            each(*output);
-        }
-    }
-}
-
 impl Backend {
     fn new(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<Self> {
         let (mut layout, mut sampler, mut raster, mut zeros) = (None, None, None, None);
-        let attributes: Vec<_> = (0..11u32)
-            .map(|index| D3D11_INPUT_ELEMENT_DESC {
-                SemanticName: s!("LOC"),
-                SemanticIndex: index,
-                Format: if index == 10 { DXGI_FORMAT_R32G32B32A32_UINT } else { DXGI_FORMAT_R32G32B32A32_FLOAT },
-                InputSlot: 0,
-                AlignedByteOffset: 16 * index,
-                InputSlotClass: D3D11_INPUT_PER_INSTANCE_DATA,
-                InstanceDataStepRate: 1,
-            })
-            .collect();
+        let attributes: [D3D11_INPUT_ELEMENT_DESC; 12] = std::array::from_fn(|index| D3D11_INPUT_ELEMENT_DESC {
+            SemanticName: s!("LOC"),
+            SemanticIndex: index as u32,
+            Format: if index == 10 { DXGI_FORMAT_R32G32B32A32_UINT } else { DXGI_FORMAT_R32G32B32A32_FLOAT },
+            InputSlot: 0,
+            AlignedByteOffset: 16 * index as u32,
+            InputSlotClass: D3D11_INPUT_PER_INSTANCE_DATA,
+            InstanceDataStepRate: 1,
+        });
         // SAFETY: every description lives through its call.
         unsafe {
             device.CreateInputLayout(&attributes, shaders::SHAPE_VS.dxbc, Some(&mut layout))?;
@@ -327,112 +508,133 @@ impl Backend {
             let initial = D3D11_SUBRESOURCE_DATA { pSysMem: data.as_ptr().cast(), ..Default::default() };
             device.CreateBuffer(&constants, Some(&initial), Some(&mut zeros))?;
         }
+        let sampler = made(sampler)?;
+        let samplers = std::array::from_fn(|_| Some(sampler.clone()));
+        let zeros = [Some(made(zeros)?)];
+        let context1 = context.cast().ok();
         Ok(Self {
             device: device.clone(),
             context: context.clone(),
-            vertex_shaders: HashMap::new(),
-            pixel_shaders: HashMap::new(),
-            compute_shaders: HashMap::new(),
+            context1,
+            shaders: Shaders::default(),
             shape_layout: made(layout)?,
-            blends: HashMap::new(),
-            sampler: made(sampler)?,
+            blends: Default::default(),
+            samplers,
             raster: made(raster)?,
-            zeros: made(zeros)?,
-            slots: Table::default(),
-            slot_views: Vec::new(),
-            clips: Table::default(),
-            elements: Table::default(),
-            shapes: None,
+            zeros,
+            tables: Vec::new(),
             surfaces: Vec::new(),
-            images: Vec::new(),
+            images: HashMap::new(),
+            captures: Vec::new(),
+            turns: TurnList::default(),
+            surface_offsets: Vec::new(),
+            last_turn: Vec::new(),
+            places: Vec::new(),
+            needed: Vec::new(),
+            below: None,
+            light: Default::default(),
         })
     }
 
-    fn run(&mut self, window: &D3D11RenderPassContext, frame: &Frame, visible: Area) -> Result<()> {
-        if frame.commands.is_empty() {
-            return Ok(());
+    fn run(&mut self, window: &D3D11RenderPassContext, frames: &[(&Frame, Area)]) -> Result<()> {
+        if self.tables.len() < frames.len() {
+            self.tables.resize_with(frames.len(), Tables::default);
         }
-        self.upload(window, frame)?;
+        for ((frame, _), tables) in frames.iter().zip(&mut self.tables) {
+            tables.fill(&self.device, &self.context, window, frame)?;
+            tables.idle = 0;
+        }
+        let is_below = |command: &Command| matches!(command, Command::Below { .. });
+        let looks = frames.iter().find(|(frame, _)| frame.below.is_some() && frame.commands.iter().any(is_below));
+        if let Some(below) = looks.and_then(|(frame, _)| frame.below.as_ref()) {
+            // Without it glass sees nothing there, as it did before.
+            if self.look_below(below).is_err() {
+                self.below = None;
+            }
+        }
+        self.turns.build(frames.len(), |i| frames[i].0);
+        let has_blur = self.turns.ranges.iter().any(|(kind, _)| *kind == Kind::Blur);
         // SAFETY: plain state changes with objects that outlive them.
         unsafe {
-            let samplers: [_; 11] = std::array::from_fn(|_| Some(self.sampler.clone()));
-            self.context.PSSetSamplers(0, Some(&samplers));
-            self.context.CSSetSamplers(0, Some(&samplers));
-            let zeros = [Some(self.zeros.clone())];
-            self.context.VSSetConstantBuffers(0, Some(&zeros));
-            self.context.PSSetConstantBuffers(0, Some(&zeros));
-            self.context.CSSetConstantBuffers(0, Some(&zeros));
+            self.context.PSSetSamplers(0, Some(&self.samplers));
+            self.context.VSSetConstantBuffers(0, Some(&self.zeros));
+            self.context.PSSetConstantBuffers(0, Some(&self.zeros));
+            if has_blur {
+                self.context.CSSetSamplers(0, Some(&self.samplers));
+                self.context.CSSetConstantBuffers(0, Some(&self.zeros));
+            }
             self.context.RSSetState(&self.raster);
             self.context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             self.context.OMSetDepthStencilState(None, 0);
-            let tables = [self.clips.view.clone(), self.elements.view.clone()];
-            self.context.PSSetShaderResources(21, Some(&tables));
         }
 
-        let mut last_use = vec![0; frame.surfaces.len()];
-        for (index, command) in frame.commands.iter().enumerate() {
-            surfaces_of(command, |surface| last_use[surface] = index);
+        self.surface_offsets.clear();
+        let mut total_surfaces = 0usize;
+        for (frame, _) in frames {
+            self.surface_offsets.push(total_surfaces);
+            total_surfaces += frame.surfaces.len();
         }
-        let mut places: Vec<Option<usize>> = vec![None; frame.surfaces.len()];
-        let mut pass = Pass { window, frame, visible, bound: None };
-        for (index, command) in frame.commands.iter().enumerate() {
-            let mut needed = Vec::new();
-            surfaces_of(command, |surface| needed.push(surface));
-            for &surface in needed.iter().filter(|&&surface| surface != WINDOW) {
-                if places[surface].is_none() {
-                    places[surface] = Some(self.take(&frame.surfaces[surface])?);
-                }
-            }
-            self.command(&mut pass, command, &places)?;
-            for surface in needed.into_iter().filter(|&surface| surface != WINDOW) {
-                if last_use[surface] == index
-                    && let Some(place) = places[surface]
-                {
-                    self.surfaces[place].used = false;
-                }
+        self.last_turn.clear();
+        self.last_turn.resize(total_surfaces, 0);
+        self.places.clear();
+        self.places.resize(total_surfaces, None);
+
+        let of = |step: &Step| &frames[step.frame].0.commands[step.command];
+        let turns = std::mem::take(&mut self.turns);
+        for (index, (_, range)) in turns.ranges.iter().enumerate() {
+            for step in &turns.steps[range.clone()] {
+                let base = self.surface_offsets[step.frame];
+                of(step).each_surface(|surface| self.last_turn[base + surface] = index);
             }
         }
+        let mut pass = Pass {
+            window,
+            frames,
+            frame: None,
+            bound: None,
+            blend: None,
+            vs: None,
+            ps: None,
+            cs: None,
+            shape_layout_bound: None,
+            vb_frame: None,
+        };
+        let result = (|| -> Result<()> {
+            for (index, (kind, range)) in turns.ranges.iter().enumerate() {
+                let steps = &turns.steps[range.clone()];
+                self.needed.clear();
+                for step in steps {
+                    of(step).each_surface(|surface| self.needed.push((step.frame, surface)));
+                }
+                for i in 0..self.needed.len() {
+                    let (frame, surface) = self.needed[i];
+                    let slot = self.surface_offsets[frame] + surface;
+                    if self.places[slot].is_none() {
+                        self.places[slot] = Some(self.take(&frames[frame].0.surfaces[surface])?);
+                    }
+                }
+                if *kind == Kind::Blur {
+                    self.chains(&mut pass, steps)?;
+                } else {
+                    for step in steps {
+                        self.command(&mut pass, step.frame, of(step))?;
+                    }
+                }
+                for i in 0..self.needed.len() {
+                    let (frame, surface) = self.needed[i];
+                    let slot = self.surface_offsets[frame] + surface;
+                    if self.last_turn[slot] == index
+                        && let Some(place) = self.places[slot]
+                    {
+                        self.surfaces[place].used = false;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.turns = turns;
         self.tidy();
-        Ok(())
-    }
-
-    fn upload(&mut self, window: &D3D11RenderPassContext, frame: &Frame) -> Result<()> {
-        let needed = size_of::<Slot>() * frame.slots.len();
-        if self.slots.reserve(&self.device, needed)? {
-            self.slot_views.clear();
-        }
-        let buffer = self.slots.buffer.as_ref().context("the slots were reserved")?;
-        while self.slot_views.len() < frame.slots.len() {
-            let first = self.slot_views.len() * SLOT_WORDS;
-            self.slot_views.push(raw_view(&self.device, buffer, first, SLOT_WORDS)?);
-        }
-        let font = &window.font_rendering_params;
-        let [a, b, c, d] = font.gamma_ratios;
-        let text = [a, b, c, d, font.grayscale_enhanced_contrast, 0.0, 0.0, 0.0];
-        let target = [0.0, 0.0, window.size.width.0 as f32, window.size.height.0 as f32];
-        fill(
-            &self.context,
-            buffer,
-            &[
-                (0, bytes(&frame.slots)),
-                (TEXT_SLOT as usize * size_of::<Slot>(), bytes(&text)),
-                (frame.surfaces[WINDOW].target as usize * size_of::<Slot>(), bytes(&target)),
-            ],
-        )?;
-        self.clips.fill(&self.device, &self.context, bytes(&frame.clips))?;
-        self.elements.fill(&self.device, &self.context, bytes(&frame.elements))?;
-
-        let data = bytes(&frame.shapes);
-        if !data.is_empty() {
-            if !self.shapes.as_ref().is_some_and(|(_, size)| *size >= data.len()) {
-                let size = data.len().max(16 * 1024).next_power_of_two();
-                self.shapes = Some((dynamic_buffer(&self.device, size, D3D11_BIND_VERTEX_BUFFER, false)?, size));
-            }
-            if let Some((buffer, _)) = &self.shapes {
-                fill(&self.context, buffer, &[(0, data)])?;
-            }
-        }
-        Ok(())
+        result
     }
 
     /// Finds a free surface or makes one.
@@ -455,87 +657,157 @@ impl Backend {
         Ok(index)
     }
 
-    /// Lets go of what has not been needed for a while.
+    /// Lets go of what has not been needed for a while, and caps idle pooled VRAM.
     fn tidy(&mut self) {
         const KEPT_FRAMES: u32 = 240;
+        const MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
         for surface in &mut self.surfaces {
             surface.used = false;
             surface.idle += 1;
         }
         self.surfaces.retain(|surface| surface.idle <= KEPT_FRAMES);
-        self.images.retain(|(image, _)| image.strong_count() > 0);
+        let mut total_bytes: usize = self.surfaces.iter().map(|surface| surface.bytes).sum();
+        while total_bytes > MAX_POOL_BYTES {
+            let Some((index, _)) = self
+                .surfaces
+                .iter()
+                .enumerate()
+                .filter(|(_, surface)| surface.idle > 1)
+                .max_by_key(|(_, surface)| (surface.idle, surface.bytes))
+            else {
+                break;
+            };
+            total_bytes -= self.surfaces.swap_remove(index).bytes;
+        }
+        for tables in &mut self.tables {
+            tables.idle += 1;
+        }
+        while self.tables.len() > 4 && self.tables.last().is_some_and(|tables| tables.idle > KEPT_FRAMES) {
+            self.tables.pop();
+        }
+        self.images.retain(|_, (image, _)| image.strong_count() > 0);
+        self.captures.retain(|captured| captured.capture.strong_count() > 0);
     }
 
-    fn command(&mut self, pass: &mut Pass, command: &Command, places: &[Option<usize>]) -> Result<()> {
+    fn command(&mut self, pass: &mut Pass, frame: usize, command: &Command) -> Result<()> {
         match command {
             Command::Clear(surface) => {
-                let pooled = self.pooled(places, *surface)?;
+                let pooled = self.pooled(frame, *surface)?;
                 let target = pooled.target.as_ref().context("a chain is never cleared")?;
                 // SAFETY: the view belongs to this device.
                 unsafe { self.context.ClearRenderTargetView(target, &[0.0; 4]) };
             }
-            Command::Copy { from, to } => self.copy(pass, *from, self.pooled(places, *to)?)?,
-            Command::Shapes { target, first, count, texture, blend } => {
-                self.bind_target(pass, *target, places)?;
+            Command::Copy { from, to } => {
+                let place =
+                    self.places[self.surface_offsets[frame] + *to].context("the window can't be read directly")?;
+                let to = &self.surfaces[place];
+                self.copy(pass, *from, to)?;
+            }
+            Command::Below { to, place } => self.under(pass, frame, *to, *place)?,
+            Command::Shapes { target, first, count, texture, blend, is_inside, .. } => {
+                self.bind_target(pass, frame, *target)?;
                 let view = match texture {
                     Texture::None => None,
                     Texture::Atlas(id) => pass.window.atlas_texture(*id),
                     Texture::Image(image) => Some(self.image(image)?),
+                    Texture::Capture(capture) => Some(self.captured(capture, capture.size.get())?.picture_view.clone()),
                 };
-                self.bind_blend(*blend)?;
-                let (vertex, pixel) = (self.vertex(&shaders::SHAPE_VS)?, self.pixel(&shaders::SHAPE_PS)?);
-                let buffer = self.shapes.as_ref().map(|(buffer, _)| buffer.clone());
-                let stride = size_of::<crate::frame::ShapeInstance>() as u32;
+                self.bind_blend(pass, *blend)?;
+                let program = if *is_inside { &shaders::SHAPE_INSIDE_PS } else { &shaders::SHAPE_PS };
+                let vs_key = shaders::SHAPE_VS.name.as_ptr() as usize;
+                let ps_key = program.name.as_ptr() as usize;
+                let (vertex, pixel) = self.shaders.vertex_and_pixel(&self.device, &shaders::SHAPE_VS, program)?;
                 // SAFETY: the instances lie inside of the buffer filled for this frame.
                 unsafe {
-                    self.context.IASetInputLayout(&self.shape_layout);
-                    self.context.IASetVertexBuffers(0, 1, Some(&buffer), Some(&stride), Some(&0));
-                    self.context.VSSetShader(&vertex, None);
-                    self.context.PSSetShader(&pixel, None);
+                    if pass.shape_layout_bound != Some(true) {
+                        self.context.IASetInputLayout(&self.shape_layout);
+                        pass.shape_layout_bound = Some(true);
+                    }
+                    if pass.vb_frame != Some(frame) {
+                        let buffer = self.tables[frame].shapes.as_ref().map(|(buffer, _)| buffer.clone());
+                        let stride = size_of::<crate::frame::ShapeInstance>() as u32;
+                        self.context.IASetVertexBuffers(0, 1, Some(&buffer), Some(&stride), Some(&0));
+                        pass.vb_frame = Some(frame);
+                    }
+                    if pass.vs != Some(vs_key) {
+                        self.context.VSSetShader(vertex, None);
+                        pass.vs = Some(vs_key);
+                    }
+                    if pass.ps != Some(ps_key) {
+                        self.context.PSSetShader(pixel, None);
+                        pass.ps = Some(ps_key);
+                    }
                     self.context.PSSetShaderResources(0, Some(&[view]));
-                    let text = Some(self.slot_views[TEXT_SLOT as usize].clone());
-                    self.context.PSSetShaderResources(4, Some(&[text]));
                     self.context.DrawInstanced(4, *count, 0, *first);
                 }
             }
-            Command::Quad(quad) => self.quad(pass, quad, places)?,
-            Command::Chain { source, output, mirror, size, levels } => {
-                pass.bound = None;
-                let source = self.pooled(places, *source)?.all.clone();
-                let output = self.pooled(places, *output)?;
-                let (writes, views) = (output.level_writes.clone(), output.level_views.clone());
-                let (first, next) =
-                    (self.compute(&shaders::CHAIN_MIRROR_CS)?, self.compute(&shaders::CHAIN_DOWNSAMPLE_CS)?);
-                let dispatch = |shader: &ID3D11ComputeShader, read, write, register, slot: u32, size: [u32; 2]| {
-                    // SAFETY: the level that is written is bound before the one that is read, so no
-                    // level is ever bound as both.
-                    unsafe {
-                        self.context.CSSetShader(shader, None);
-                        self.context.CSSetUnorderedAccessViews(1, 1, Some(&Some(write)), None);
-                        self.context.CSSetShaderResources(0, Some(&[Some(read)]));
-                        let slot = Some(self.slot_views[slot as usize].clone());
-                        self.context.CSSetShaderResources(register, Some(&[slot]));
-                        self.context.Dispatch(size[0].div_ceil(16), size[1].div_ceil(16), 1);
-                    }
-                };
-                // SAFETY: unbinds the surface that is read next.
-                unsafe { self.context.OMSetRenderTargets(None, None) };
-                dispatch(&first, source, writes[0].clone(), 4, *mirror, *size);
-                for (index, (slot, size)) in levels.iter().enumerate() {
-                    dispatch(&next, views[index].clone(), writes[index + 1].clone(), 5, *slot, *size);
-                }
-                // SAFETY: the chain is read by pixel shaders from here on.
-                unsafe {
-                    self.context.CSSetUnorderedAccessViews(1, 1, Some(&None), None);
-                    self.context.CSSetShaderResources(0, Some(&[None]));
-                }
-            }
+            Command::Quad(quad) => self.quad(pass, frame, quad)?,
+            Command::Chain { .. } => anyhow::bail!("chains are filled together"),
         }
         Ok(())
     }
 
-    fn pooled(&self, places: &[Option<usize>], surface: SurfaceId) -> Result<&Pooled> {
-        let place = places[surface].context("the window can't be read directly")?;
+    /// Fills chains, every level of all of them at the same time.
+    fn chains(&mut self, pass: &mut Pass, steps: &[Step]) -> Result<()> {
+        let first_key = shaders::CHAIN_MIRROR_CS.name.as_ptr() as usize;
+        let next_key = shaders::CHAIN_DOWNSAMPLE_CS.name.as_ptr() as usize;
+        let _ = self.shaders.compute(&self.device, &shaders::CHAIN_MIRROR_CS)?;
+        let _ = self.shaders.compute(&self.device, &shaders::CHAIN_DOWNSAMPLE_CS)?;
+        pass.bound = None;
+        // SAFETY: unbinds the surfaces that are read next.
+        unsafe { self.context.OMSetRenderTargets(None, None) };
+        for level in 0.. {
+            let mut any = false;
+            let (cs_key, shader) = if level == 0 {
+                (first_key, &self.shaders.compute[&first_key])
+            } else {
+                (next_key, &self.shaders.compute[&next_key])
+            };
+            for step in steps {
+                let Command::Chain { source, output, mirror, size, levels } =
+                    &pass.frames[step.frame].0.commands[step.command]
+                else {
+                    continue;
+                };
+                let output = self.pooled(step.frame, *output)?;
+                let (read, register, slot, size) = match level {
+                    0 => (&self.pooled(step.frame, *source)?.all, 4, *mirror, *size),
+                    _ => match levels.get(level - 1) {
+                        Some((slot, size)) => (&output.level_views[level - 1], 5, *slot, *size),
+                        None => continue,
+                    },
+                };
+                if !any && pass.cs != Some(cs_key) {
+                    // SAFETY: the shader belongs to this device.
+                    unsafe { self.context.CSSetShader(shader, None) };
+                    pass.cs = Some(cs_key);
+                }
+                any = true;
+                // SAFETY: the level that is written is bound before the one that is read, so no level is
+                // ever bound as both.
+                unsafe {
+                    let write = Some(output.level_writes[level].clone());
+                    self.context.CSSetUnorderedAccessViews(1, 1, Some(&write), None);
+                    self.context.CSSetShaderResources(0, Some(&[Some(read.clone())]));
+                    let slot = Some(self.tables[step.frame].slot_views[slot as usize].clone());
+                    self.context.CSSetShaderResources(register, Some(&[slot]));
+                    self.context.Dispatch(size[0].div_ceil(16), size[1].div_ceil(16), 1);
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        // SAFETY: the chains are read by pixel shaders from here on.
+        unsafe {
+            self.context.CSSetUnorderedAccessViews(1, 1, Some(&None), None);
+            self.context.CSSetShaderResources(0, Some(&[None]));
+        }
+        Ok(())
+    }
+
+    fn pooled(&self, frame: usize, surface: SurfaceId) -> Result<&Pooled> {
+        let place = self.places[self.surface_offsets[frame] + surface].context("the window can't be read directly")?;
         Ok(&self.surfaces[place])
     }
 
@@ -569,22 +841,34 @@ impl Backend {
         Ok(())
     }
 
-    fn quad(&mut self, pass: &mut Pass, quad: &Quad, places: &[Option<usize>]) -> Result<()> {
-        self.bind_target(pass, quad.target, places)?;
-        self.bind_blend(quad.blend)?;
-        let (vertex, pixel) = (self.vertex(&shaders::SURFACE_VS)?, self.pixel(quad.program)?);
+    fn quad(&mut self, pass: &mut Pass, frame: usize, quad: &Quad) -> Result<()> {
+        self.bind_target(pass, frame, quad.target)?;
+        self.bind_blend(pass, quad.blend)?;
+        let vs_key = shaders::SURFACE_VS.name.as_ptr() as usize;
+        let ps_key = quad.program.name.as_ptr() as usize;
+        let (vertex, pixel) = self.shaders.vertex_and_pixel(&self.device, &shaders::SURFACE_VS, quad.program)?;
+        let slot_views = &self.tables[frame].slot_views;
         // SAFETY: the target was bound first, so what is read is not bound for writing any more.
         unsafe {
-            self.context.IASetInputLayout(None);
-            self.context.VSSetShader(&vertex, None);
-            self.context.PSSetShader(&pixel, None);
-            self.context.VSSetShaderResources(3, Some(&[Some(self.slot_views[quad.place as usize].clone())]));
-            for (register, surface) in &quad.textures {
-                let view = self.pooled(places, *surface)?.all.clone();
+            if pass.shape_layout_bound != Some(false) {
+                self.context.IASetInputLayout(None);
+                pass.shape_layout_bound = Some(false);
+            }
+            if pass.vs != Some(vs_key) {
+                self.context.VSSetShader(vertex, None);
+                pass.vs = Some(vs_key);
+            }
+            if pass.ps != Some(ps_key) {
+                self.context.PSSetShader(pixel, None);
+                pass.ps = Some(ps_key);
+            }
+            self.context.VSSetShaderResources(3, Some(&[Some(slot_views[quad.place as usize].clone())]));
+            for (register, surface) in quad.textures.iter() {
+                let view = self.pooled(frame, *surface)?.all.clone();
                 self.context.PSSetShaderResources(*register, Some(&[Some(view)]));
             }
-            for (register, slot) in &quad.slots {
-                let view = self.slot_views[*slot as usize].clone();
+            for (register, slot) in quad.slots.iter() {
+                let view = slot_views[*slot as usize].clone();
                 self.context.PSSetShaderResources(*register, Some(&[Some(view)]));
             }
             self.context.Draw(4, 0);
@@ -592,25 +876,176 @@ impl Backend {
         Ok(())
     }
 
-    fn bind_target(&self, pass: &mut Pass, target: SurfaceId, places: &[Option<usize>]) -> Result<()> {
-        if pass.bound == Some(target) {
+    fn under(&mut self, pass: &mut Pass, frame: usize, to: SurfaceId, place: u32) -> Result<()> {
+        let Some(view) = self.below.as_ref().map(|below| below.view.clone()) else { return Ok(()) };
+        self.bind_target(pass, frame, to)?;
+        self.bind_blend(pass, Blend::Under)?;
+        let slot = Some(self.tables[frame].slot_views[place as usize].clone());
+        let (vertex, pixel) = self.shaders.vertex_and_pixel(&self.device, &shaders::SURFACE_VS, &shaders::BELOW_PS)?;
+        // SAFETY: plain state changes with objects that outlive them.
+        unsafe {
+            self.context.IASetInputLayout(None);
+            self.context.VSSetShader(vertex, None);
+            self.context.PSSetShader(pixel, None);
+            self.context.VSSetShaderResources(3, Some(std::slice::from_ref(&slot)));
+            self.context.PSSetShaderResources(0, Some(&[Some(view)]));
+            self.context.PSSetShaderResources(3, Some(&[slot]));
+            self.context.Draw(4, 0);
+        }
+        pass.shape_layout_bound = Some(false);
+        (pass.vs, pass.ps) = (None, None);
+        Ok(())
+    }
+
+    /// Learns what is below the window now. Has to come before anything else of a frame is bound.
+    fn look_below(&mut self, below: &Rc<dyn Below>) -> Result<()> {
+        let Some((count, light)) = below.newest(&self.device) else {
+            self.below = None;
+            return Ok(());
+        };
+        let known = self.below.take().filter(|known| std::ptr::addr_eq(known.of.as_ptr(), Rc::as_ptr(below)));
+        if known.as_ref().is_some_and(|known| known.count == count) {
+            self.below = known;
             return Ok(());
         }
-        pass.bound = Some(target);
-        let surface = &pass.frame.surfaces[target];
+        let mut result = Ok(known);
+        let was_read = below.read(&mut |picture| {
+            let known = std::mem::replace(&mut result, Ok(None)).ok().flatten();
+            result = self.keep_below(below, count, light, picture, known).map(Some);
+        });
+        self.below = result?;
+        if !was_read && let Some(below) = &mut self.below {
+            // Tried again with the next frame.
+            below.count = below.count.wrapping_sub(1);
+        }
+        Ok(())
+    }
+
+    fn keep_below(
+        &mut self,
+        below: &Rc<dyn Below>,
+        count: u32,
+        light: Light,
+        picture: &ID3D11Texture2D,
+        known: Option<BelowPicture>,
+    ) -> Result<BelowPicture> {
+        let mut is = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: every description lives through its call, and the picture can be read for as long as this runs.
+        unsafe {
+            picture.GetDesc(&mut is);
+            let format = if light == Light::Screen { is.Format } else { DXGI_FORMAT_B8G8R8A8_UNORM };
+            let same = |known: &BelowPicture| {
+                (known.is.Width, known.is.Height, known.is.Format) == (is.Width, is.Height, format)
+            };
+            let own = match known.filter(same) {
+                Some(known) => BelowPicture { count, ..known },
+                None => {
+                    let is = D3D11_TEXTURE2D_DESC {
+                        Format: format,
+                        MipLevels: 1,
+                        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                        MiscFlags: 0,
+                        ..is
+                    };
+                    let (mut texture, mut view, mut target) = (None, None, None);
+                    self.device.CreateTexture2D(&is, None, Some(&mut texture))?;
+                    let texture: ID3D11Texture2D = made(texture)?;
+                    self.device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+                    self.device.CreateRenderTargetView(&texture, None, Some(&mut target))?;
+                    BelowPicture {
+                        of: Rc::downgrade(below),
+                        count,
+                        is,
+                        texture,
+                        view: made(view)?,
+                        target: made(target)?,
+                    }
+                }
+            };
+            let (white, is_pq) = match light {
+                Light::Screen => {
+                    self.context.CopyResource(&own.texture, picture);
+                    return Ok(own);
+                }
+                Light::Pq { white } => (white, 1.0),
+                Light::Linear { white } => (white, 0.0),
+            };
+            let mut view = None;
+            self.device.CreateShaderResourceView(picture, None, Some(&mut view))?;
+            let (width, height) = (is.Width as f32, is.Height as f32);
+            // `Surface` of the shader, up to its colour.
+            let mut quad = [0f32; SLOT_WORDS];
+            quad[2..4].copy_from_slice(&[width, height]);
+            quad[16..18].copy_from_slice(&[white, is_pq]);
+            let mut target = [0f32; SLOT_WORDS];
+            target[2..4].copy_from_slice(&[width, height]);
+            self.light[0].fill(&self.device, &self.context, bytes(&quad))?;
+            self.light[1].fill(&self.device, &self.context, bytes(&target))?;
+            let (quad, bound) = (self.light[0].view.clone(), self.light[1].view.clone());
+            let blend = blend_state(&self.device, Blend::Replace)?;
+            let (vertex, pixel) =
+                self.shaders.vertex_and_pixel(&self.device, &shaders::SURFACE_VS, &shaders::BELOW_LIGHT_PS)?;
+            let context = &self.context;
+            context.RSSetState(&self.raster);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: width,
+                Height: height,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+            context.RSSetScissorRects(Some(&[RECT {
+                left: 0,
+                top: 0,
+                right: is.Width as i32,
+                bottom: is.Height as i32,
+            }]));
+            context.OMSetDepthStencilState(None, 0);
+            context.OMSetBlendState(&blend, None, u32::MAX);
+            context.OMSetRenderTargets(Some(&[Some(own.target.clone())]), None);
+            context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            context.IASetInputLayout(None);
+            context.VSSetConstantBuffers(0, Some(&self.zeros));
+            context.VSSetShader(vertex, None);
+            context.PSSetShader(pixel, None);
+            context.VSSetShaderResources(3, Some(std::slice::from_ref(&quad)));
+            context.VSSetShaderResources(20, Some(std::slice::from_ref(&bound)));
+            context.PSSetShaderResources(0, Some(&[view]));
+            context.PSSetShaderResources(3, Some(&[quad]));
+            context.PSSetShaderResources(20, Some(&[bound]));
+            context.Draw(4, 0);
+            context.OMSetRenderTargets(None, None);
+            context.PSSetShaderResources(0, Some(&[None]));
+            Ok(own)
+        }
+    }
+
+    /// Binds a surface of a frame to draw into, and the tables that belong to the frame.
+    fn bind_target(&self, pass: &mut Pass, frame: usize, target: SurfaceId) -> Result<()> {
+        if pass.bound == Some((frame, target)) {
+            return Ok(());
+        }
+        pass.bound = Some((frame, target));
+        let (drawn, visible) = pass.frames[frame];
+        let surface = &drawn.surfaces[target];
+        let tables = &self.tables[frame];
+        if pass.frame.replace(frame) != Some(frame) {
+            let views = [tables.clips.view.clone(), tables.elements.view.clone()];
+            // SAFETY: the views belong to this device.
+            unsafe { self.context.PSSetShaderResources(21, Some(&views)) };
+        }
         let (view, [width, height], seen) = if target == WINDOW {
             let size = pass.window.size;
-            (pass.window.render_target_view.clone(), [size.width.0 as u32, size.height.0 as u32], pass.visible)
+            (pass.window.render_target_view.clone(), [size.width.0 as u32, size.height.0 as u32], visible)
         } else {
             let [width, height] = surface.size;
             let whole = Area { left: 0, top: 0, right: width as i32, bottom: height as i32 };
-            let view = self.pooled(places, target)?.target.clone().context("chains are written by compute")?;
+            let view = self.pooled(frame, target)?.target.clone().context("chains are written by compute")?;
             (view, [width, height], whole)
         };
         let viewport =
             D3D11_VIEWPORT { Width: width as f32, Height: height as f32, MaxDepth: 1.0, ..Default::default() };
         let scissor = RECT { left: seen.left, top: seen.top, right: seen.right, bottom: seen.bottom };
-        let bound = [Some(self.slot_views[surface.target as usize].clone())];
+        let bound = [Some(tables.slot_views[surface.target as usize].clone())];
         // SAFETY: plain state changes with objects that outlive them.
         unsafe {
             self.context.OMSetRenderTargets(Some(&[Some(view)]), None);
@@ -622,57 +1057,68 @@ impl Backend {
         Ok(())
     }
 
-    fn bind_blend(&mut self, blend: Blend) -> Result<()> {
-        if !self.blends.contains_key(&blend) {
-            self.blends.insert(blend, blend_state(&self.device, blend)?);
+    fn bind_blend(&mut self, pass: &mut Pass, blend: Blend) -> Result<()> {
+        if pass.blend == Some(blend) {
+            return Ok(());
         }
+        let index = blend_index(blend);
+        let state = match &mut self.blends[index] {
+            Some(state) => state,
+            slot @ None => slot.insert(blend_state(&self.device, blend)?),
+        };
         // SAFETY: the state belongs to this device.
-        unsafe { self.context.OMSetBlendState(&self.blends[&blend], None, u32::MAX) };
+        unsafe { self.context.OMSetBlendState(&*state, None, u32::MAX) };
+        pass.blend = Some(blend);
         Ok(())
     }
 
-    fn vertex(&mut self, program: &'static Program) -> Result<ID3D11VertexShader> {
-        if let Some(shader) = self.vertex_shaders.get(program.name) {
-            return Ok(shader.clone());
+    fn captured(&mut self, capture: &Rc<Capture>, size: [u32; 2]) -> Result<&Captured> {
+        let known = self.captures.iter().position(|known| std::ptr::eq(known.capture.as_ptr(), Rc::as_ptr(capture)));
+        if let Some(index) = known.filter(|&index| self.captures[index].size == size) {
+            return Ok(&self.captures[index]);
         }
-        let mut shader = None;
-        // SAFETY: the code was compiled for this stage.
-        unsafe { self.device.CreateVertexShader(program.dxbc, None, Some(&mut shader)).context(program.name)? };
-        let shader = made(shader)?;
-        self.vertex_shaders.insert(program.name, shader.clone());
-        Ok(shader)
-    }
-
-    fn pixel(&mut self, program: &'static Program) -> Result<ID3D11PixelShader> {
-        if let Some(shader) = self.pixel_shaders.get(program.name) {
-            return Ok(shader.clone());
+        let picture_desc = D3D11_TEXTURE2D_DESC {
+            Width: size[0],
+            Height: size[1],
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let behind_desc = D3D11_TEXTURE2D_DESC { BindFlags: 0, ..picture_desc };
+        let (mut picture, mut picture_view, mut behind) = (None, None, None);
+        // SAFETY: every description lives through its call.
+        unsafe {
+            self.device.CreateTexture2D(&picture_desc, None, Some(&mut picture))?;
+            let picture: ID3D11Texture2D = made(picture)?;
+            self.device.CreateShaderResourceView(&picture, None, Some(&mut picture_view))?;
+            self.device.CreateTexture2D(&behind_desc, None, Some(&mut behind))?;
+            let made = Captured {
+                capture: Rc::downgrade(capture),
+                picture,
+                picture_view: made(picture_view)?,
+                behind: made(behind)?,
+                size,
+            };
+            let index = known.unwrap_or(self.captures.len());
+            match known {
+                Some(index) => self.captures[index] = made,
+                None => self.captures.push(made),
+            }
+            Ok(&self.captures[index])
         }
-        let mut shader = None;
-        // SAFETY: the code was compiled for this stage.
-        unsafe { self.device.CreatePixelShader(program.dxbc, None, Some(&mut shader)).context(program.name)? };
-        let shader = made(shader)?;
-        self.pixel_shaders.insert(program.name, shader.clone());
-        Ok(shader)
-    }
-
-    fn compute(&mut self, program: &'static Program) -> Result<ID3D11ComputeShader> {
-        if let Some(shader) = self.compute_shaders.get(program.name) {
-            return Ok(shader.clone());
-        }
-        let mut shader = None;
-        // SAFETY: the code was compiled for this stage.
-        unsafe { self.device.CreateComputeShader(program.dxbc, None, Some(&mut shader)).context(program.name)? };
-        let shader = made(shader)?;
-        self.compute_shaders.insert(program.name, shader.clone());
-        Ok(shader)
     }
 
     fn image(&mut self, image: &Rc<ImageData>) -> Result<ID3D11ShaderResourceView> {
-        let known = self
-            .images
-            .iter()
-            .find(|(known, _)| known.strong_count() > 0 && std::ptr::eq(known.as_ptr(), Rc::as_ptr(image)));
-        if let Some((_, view)) = known {
+        let key = Rc::as_ptr(image) as usize;
+        if let Some((known, view)) = self.images.get(&key)
+            && known.strong_count() > 0
+            && std::ptr::eq(known.as_ptr(), Rc::as_ptr(image))
+        {
             return Ok(view.clone());
         }
         let (width, height) = (image.width, image.height);
@@ -705,15 +1151,22 @@ impl Backend {
             self.device.CreateShaderResourceView(&made(texture)?, None, Some(&mut view))?;
         }
         let view: ID3D11ShaderResourceView = made(view)?;
-        self.images.push((Rc::downgrade(image), view.clone()));
+        self.images.insert(key, (Rc::downgrade(image), view.clone()));
         Ok(view)
     }
 }
 
-/// The frame being drawn and the target that is bound.
+/// The frames being drawn and what is bound.
 struct Pass<'a> {
     window: &'a D3D11RenderPassContext,
-    frame: &'a Frame,
-    visible: Area,
-    bound: Option<SurfaceId>,
+    frames: &'a [(&'a Frame, Area)],
+    /// The frame whose tables are bound.
+    frame: Option<usize>,
+    bound: Option<(usize, SurfaceId)>,
+    blend: Option<Blend>,
+    vs: Option<usize>,
+    ps: Option<usize>,
+    cs: Option<usize>,
+    shape_layout_bound: Option<bool>,
+    vb_frame: Option<usize>,
 }
