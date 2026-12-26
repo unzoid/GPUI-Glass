@@ -6031,6 +6031,26 @@ impl Window {
         });
     }
 
+    /// The same for a pass that changes all of `bounds`, also what lies outside of the content mask. So
+    /// all that is painted there before is drawn before it, and the rest after it.
+    pub fn paint_unclipped_render_pass(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        pass: Rc<dyn RenderPass>,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        if bounds.intersects(&self.snapped_content_mask().bounds) {
+            self.rendered_frame.insert_primitive(PaintRenderPass {
+                order: 0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                pass,
+            });
+        }
+    }
+
     /// Finds the texels of a glyph for a [`RenderPass`] to draw, rasterizing it
     /// if the window has not drawn it before. Returns the tile and the offset of
     /// its top left corner from the glyph's origin on the baseline, in device

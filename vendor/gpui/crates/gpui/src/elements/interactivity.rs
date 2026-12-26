@@ -3392,8 +3392,8 @@ impl Interactivity {
             && let Some(state) = element_state
         {
             let mut fade = state.fade.borrow_mut();
-            // Only the paint knows what is under the mouse now.
-            if hitbox.is_some() || fade.is_touched(touched) {
+            // Only the paint knows what is under the mouse now, which is nothing to one that doesn't answer it.
+            if hitbox.is_some() || !answers || fade.is_touched(touched) {
                 fade.apply(&mut style, touched, self.fades, window, cx);
             } else {
                 fade.stay(&mut style);
@@ -4392,6 +4392,48 @@ mod tests {
         assert_eq!(render_count.get(), initial_render_count + 2);
         assert_eq!(anonymous_paint_count.get(), 1);
         assert_eq!(stateful_width.get(), px(10.));
+    }
+
+    #[gpui::test]
+    fn one_that_stops_to_answer_the_mouse_gets_its_new_color(cx: &mut TestAppContext) {
+        struct Key(bool);
+        impl Render for Key {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let waits = self.0;
+                div().id("key").group("key").size(px(20.)).child(
+                    div().id("cap").fades().size_full().map(|cap| match waits {
+                        true => cap.bg(crate::blue()),
+                        false => cap
+                            .bg(crate::black())
+                            .group_hover("key", |style| style.bg(crate::white())),
+                    }),
+                )
+            }
+        }
+        let window = cx.add_window(|_, _| Key(false));
+        let any = AnyWindowHandle::from(window);
+        cx.update_window(any, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
+        })
+        .unwrap();
+        cx.run_frame();
+        window
+            .update(cx, |key, _, cx| {
+                key.0 = true;
+                cx.notify();
+            })
+            .unwrap();
+        for _ in 0..3 {
+            cx.run_frame();
+            cx.executor().advance_clock(Duration::from_secs(1));
+        }
+        let ground = cx
+            .update_window(any, |_, window, _| {
+                window.rendered_frame.scene.quads[0].background.as_solid()
+            })
+            .unwrap();
+        assert_eq!(ground, Some(crate::blue()));
     }
 
     #[gpui::test]

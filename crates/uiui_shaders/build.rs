@@ -47,6 +47,10 @@ const MODULES: &[Module] = &[
         ],
     },
     Module {
+        files: &["Window", "Clip", "Dust"],
+        entries: &[one("DUST_VS", "dust_vertex"), one("DUST_PS", "dust_fragment")],
+    },
+    Module {
         files: &["Window", "Clip", "SurfaceTypes", "Surface"],
         entries: &[
             one("SURFACE_VS", "surface_vertex"),

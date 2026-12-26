@@ -455,6 +455,19 @@ impl Backend {
                 open.pass.draw(0..4, *first..first + count);
             }
             Command::Quad(quad) => self.quad(pass, frame, quad)?,
+            Command::Dust { target, picture, place, count, blend, .. } => {
+                let shown = self.captured(picture, picture.size.get()).picture_view.clone();
+                self.open(pass, frame, *target, false)?;
+                self.look(pass, &shaders::DUST_VS, &shaders::DUST_PS, *blend)?;
+                let bound = pass.frames[frame].0.surfaces[*target].target;
+                let tables = &self.tables[pass.first + frame];
+                let vertex = self.group(&shaders::DUST_VS, tables, bound, |_| None, |_| Some(*place))?;
+                let pixel = self.group(&shaders::DUST_PS, tables, bound, |_| Some(&shown), |_| Some(*place))?;
+                let open = pass.open.as_mut().context("nothing is drawn into")?;
+                open.pass.set_bind_group(0, &pixel, &[]);
+                open.pass.set_bind_group(1, &vertex, &[]);
+                open.pass.draw(0..4, 0..*count);
+            }
             Command::Chain { .. } => anyhow::bail!("chains are filled together"),
         }
         Ok(())

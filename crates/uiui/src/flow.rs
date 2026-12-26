@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use uiui_render::color::Color;
 use uiui_render::geometry::{Affine, Point, point, rect};
-use uiui_render::layer::{Capture, Contents, Layer};
+use uiui_render::layer::{Capture, Contents, Dust, Layer};
 use uiui_render::{capture, capture_over, paint, sees_behind};
 
 /// How long something takes to go, and to come. Both begin at once.
@@ -52,7 +52,7 @@ const LONG: f64 = 260.0;
 /// How much smaller something is as it comes, and how far its edges move for that at most.
 const SMALLER: f64 = 0.05;
 const REACH: f64 = 10.0;
-/// What is drawn around an element, as a ring or a shadow is.
+/// What is drawn around an element, as a ring is, if nothing else is said.
 const AROUND: f32 = 16.0;
 
 /// Lays its items out as a `div` does. One that is new fades in, one that is gone fades out where it
@@ -69,6 +69,8 @@ pub struct Flow {
     keeps_size: bool,
     turn: Option<u64>,
     held: Option<(ElementId, Pixels)>,
+    dissolves: Option<ElementId>,
+    beyond: f32,
 }
 
 /// A column, unless it is told to be something else.
@@ -85,6 +87,8 @@ pub fn flow(id: impl Into<ElementId>) -> Flow {
         keeps_size: false,
         turn: None,
         held: None,
+        dissolves: None,
+        beyond: AROUND,
     }
 }
 
@@ -133,6 +137,19 @@ impl Flow {
     /// others until it is let go and back in its place.
     pub fn holds(mut self, held: Option<(impl Into<ElementId>, Pixels)>) -> Self {
         self.held = held.map(|(key, top)| (key.into(), top));
+        self
+    }
+
+    /// How far beyond their edges the items draw, as cards with a large shadow do.
+    pub fn draws_beyond(mut self, beyond: f32) -> Self {
+        self.beyond = beyond;
+        self
+    }
+
+    /// If the item with this key goes, it turns to dust that is carried off above the others. That is for what the
+    /// user took away. The others close the gap once the dust gets thin.
+    pub fn dissolves(mut self, key: Option<impl Into<ElementId>>) -> Self {
+        self.dissolves = key.map(Into::into);
         self
     }
 
@@ -220,9 +237,12 @@ struct Gone {
     part: f64,
     way: Point,
     crosses: bool,
+    /// It turns to this dust.
+    dust: Option<u32>,
 }
 
 struct Leaves {
+    key: ElementId,
     painted: Painted,
     place: Bounds<Pixels>,
     is_glass: bool,
@@ -243,6 +263,8 @@ struct State {
     corner: gpui::Point<Pixels>,
     left: gpui::Point<Pixels>,
     last: Option<Instant>,
+    /// How long the others stay where they are, so that something turns to dust on an empty ground.
+    waits: f64,
 }
 
 pub struct Laid {
@@ -283,9 +305,9 @@ fn around(bounds: Bounds<Pixels>, window: &Window) -> Bounds<Pixels> {
     Bounds::from_corners(at(down(first.x), down(first.y)), at(up(last.x), up(last.y)))
 }
 
-fn seen_part(bounds: Bounds<Pixels>, window: &Window) -> Bounds<Pixels> {
+fn seen_part(bounds: Bounds<Pixels>, beyond: f32, window: &Window) -> Bounds<Pixels> {
     let whole = Bounds::new(Default::default(), window.viewport_size());
-    around(bounds.dilate(px(AROUND)).intersect(&whole), window).intersect(&whole)
+    around(bounds.dilate(px(beyond)).intersect(&whole), window).intersect(&whole)
 }
 
 fn shown(picture: &Rc<Capture>, size: Size<Pixels>) -> Layer {
@@ -358,7 +380,7 @@ impl State {
             if let Some(painted) = seen.painted {
                 let offset = at(px(seen.pose.x.value as f32), px(seen.pose.y.value as f32));
                 let place = Bounds::new(seen.rest.origin + offset, seen.rest.size);
-                self.leaves.push(Leaves { painted, place, is_glass: seen.pose.is_glass });
+                self.leaves.push(Leaves { key: seen.key, painted, place, is_glass: seen.pose.is_glass });
             }
         }
     }
@@ -368,28 +390,43 @@ impl State {
         let before = std::mem::take(&mut self.seen);
         let matches = match_before(&before, items);
         let mut slots: Vec<Option<Seen>> = before.into_iter().map(Some).collect();
+        let mut by = None;
         self.seen = items
             .iter()
             .zip(rests)
             .zip(matches)
             .map(|(((key, _), rest), found)| match found.and_then(|at| slots[at].take()) {
-                Some(seen) => Seen { rest: *rest, ..seen },
+                Some(seen) => {
+                    by.get_or_insert(rest.origin - seen.rest.origin);
+                    Seen { rest: *rest, ..seen }
+                }
                 None => {
                     Seen { key: key.clone(), rest: *rest, pose: Pose { here: 1.0, ..Pose::default() }, painted: None }
                 }
             })
             .collect();
+        self.follow(by);
+    }
+
+    /// The dust goes along when the others are scrolled. Nothing else is there for so long.
+    fn follow(&mut self, by: Option<gpui::Point<Pixels>>) {
+        for gone in self.gone.iter_mut().filter(|gone| gone.dust.is_some()) {
+            gone.place.origin += by.unwrap_or_default();
+        }
     }
 
     /// Goes on by `time`. Returns whether anything moves.
     fn advance(&mut self, time: f64, comes: f64) -> bool {
+        for gone in &mut self.gone {
+            gone.part += time / gone.lasts(comes);
+        }
+        self.gone.retain(|gone| gone.part < 1.0);
+        let waited = time.min(self.waits);
+        self.waits -= waited;
+        let time = time - waited;
         for seen in &mut self.seen {
             seen.pose.advance(time, comes);
         }
-        for gone in &mut self.gone {
-            gone.part += time / if gone.crosses { comes } else { GOES };
-        }
-        self.gone.retain(|gone| gone.part < 1.0);
         if let Some(size) = &mut self.size {
             let mut is_on_its_way = false;
             for side in size {
@@ -425,7 +462,8 @@ impl State {
                 })
             {
                 let place = area - corner;
-                self.gone = vec![Gone { picture, shape: None, place, part: 0.0, way: Point::default(), crosses: true }];
+                let way = Point::default();
+                self.gone = vec![Gone { picture, shape: None, place, part: 0.0, way, crosses: true, dust: None }];
             }
         }
         let [seen] = self.seen.as_mut_slice() else { return };
@@ -445,7 +483,7 @@ impl State {
 
 impl Element for Flow {
     type RequestLayoutState = Laid;
-    /// Whether the size changes, so that what is outside is not seen.
+    /// Whether the height changes, so that what is outside is not seen.
     type PrepaintState = bool;
 
     fn id(&self) -> Option<ElementId> {
@@ -566,7 +604,11 @@ impl Element for Flow {
                     state.leaves.clear();
                     state.seen.iter_mut().for_each(|seen| seen.pose = Pose { here: 1.0, ..Pose::default() });
                 }
+                if state.leaves.iter().any(|gone| self.dissolves.as_ref() == Some(&gone.key)) {
+                    state.waits = Dust::THINS;
+                }
             } else {
+                state.follow(rests.first().zip(state.seen.first()).map(|(rest, seen)| rest.origin - seen.rest.origin));
                 for (seen, rest) in state.seen.iter_mut().zip(&rests) {
                     seen.rest = *rest;
                 }
@@ -597,7 +639,7 @@ impl Element for Flow {
             }
             state.was = bounds.size;
             (state.left, state.corner) = (state.corner, corner);
-            let clips = state.size.is_some();
+            let clips = state.size.is_some_and(|[_, height]| (height.target - height.value).abs() > 0.5);
             window.with_text_style(laid.style.text_style().cloned(), |window| {
                 window.with_content_mask(clips.then(|| clip(bounds)), |window| {
                     for ((key, item), seen) in lowest_first(&mut self.items, &mut state.seen) {
@@ -626,7 +668,7 @@ impl Element for Flow {
         cx: &mut App,
     ) {
         let ground = DynamicColor::SYSTEM_BACKGROUND.resolve(Environment::of(window, cx).appearance);
-        let items = &mut self.items;
+        let (items, dissolves, beyond) = (&mut self.items, self.dissolves.as_ref(), self.beyond);
         let way = if self.returns { point(-self.way.x, -self.way.y) } else { self.way };
         let text = laid.style.text_style().cloned();
         // What is beyond the edges of a sheet that slides is not part of the item.
@@ -637,30 +679,34 @@ impl Element for Flow {
             if self.crosses
                 && let [(key, item)] = items.as_mut_slice()
             {
-                let area = seen_part(bounds, window);
+                let area = seen_part(bounds, beyond, window);
                 return window.with_text_style(text, |window| {
                     let draw = |window: &mut Window| window.with_id(key.clone(), |window| item.paint(window, cx));
                     state.cross(area, corner, window, draw)
                 });
             }
             window.with_content_mask(clips.then(|| clip(bounds)), |window| {
-                for gone in &state.gone {
+                for gone in state.gone.iter().filter(|gone| gone.dust.is_none()) {
                     gone.paint(corner, window);
                 }
-                for Leaves { painted, place, is_glass } in std::mem::take(&mut state.leaves) {
-                    let place = seen_part(place + left, window).intersect(&around(mask, window));
+                for Leaves { key, painted, place, is_glass } in std::mem::take(&mut state.leaves) {
+                    let place = seen_part(place + left, beyond, window).intersect(&around(mask, window));
                     if place.size.width <= px(0.0) || place.size.height <= px(0.0) {
                         continue;
                     }
                     let [picture, whole] = [(); 2].map(|()| Rc::new(Capture::default()));
                     let again = |window: &mut Window| window.paint_again(painted);
                     if capture(&picture, place, ground, window, again) {
-                        let shape = (is_glass && capture_over(&whole, place, window, again)).then(|| picture.clone());
-                        let picture = if is_glass { whole } else { picture };
+                        let dust = (dissolves == Some(&key)).then(|| own_dust(&key));
+                        let is_over = is_glass && dust.is_none() && capture_over(&whole, place, window, again);
+                        let shape = is_over.then(|| picture.clone());
+                        let picture = if is_over { whole } else { picture };
                         // From where it was seen, also when all of it is somewhere else at once.
-                        let gone =
-                            Gone { picture, shape, place: place - corner, part: 0.0, way, crosses: self.crosses };
-                        gone.paint(corner, window);
+                        let place = place - corner;
+                        let gone = Gone { picture, shape, place, part: 0.0, way, crosses: self.crosses, dust };
+                        if dust.is_none() {
+                            gone.paint(corner, window);
+                        }
                         state.gone.push(gone);
                     }
                 }
@@ -671,15 +717,26 @@ impl Element for Flow {
                             window.with_id(key.clone(), |window| {
                                 let place = seen.rest + corner;
                                 let draw = |window: &mut Window| item.paint(window, cx);
-                                let ((), is_glass) = sees_behind(|| carry(&mut seen.pose, place, ground, window, draw));
+                                let ((), is_glass) =
+                                    sees_behind(|| carry(&mut seen.pose, place, beyond, ground, window, draw));
                                 seen.pose.is_glass |= is_glass;
                             });
                         });
                     }
                 });
             });
+            for gone in state.gone.iter().filter(|gone| gone.dust.is_some()) {
+                gone.paint(corner, window);
+            }
         });
     }
+}
+
+/// The dust of one item flies like that of no other.
+fn own_dust(key: &ElementId) -> u32 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish() as u32
 }
 
 /// Something that is held can be pulled out a little, against a growing resistance.
@@ -715,7 +772,14 @@ fn clip(bounds: Bounds<Pixels>) -> ContentMask<Pixels> {
 }
 
 /// Paints something that rests at `place` where its pose has it.
-fn carry(pose: &mut Pose, place: Bounds<Pixels>, ground: Color, window: &mut Window, draw: impl FnOnce(&mut Window)) {
+fn carry(
+    pose: &mut Pose,
+    place: Bounds<Pixels>,
+    beyond: f32,
+    ground: Color,
+    window: &mut Window,
+    draw: impl FnOnce(&mut Window),
+) {
     if pose.rests() {
         return draw(window);
     }
@@ -723,7 +787,7 @@ fn carry(pose: &mut Pose, place: Bounds<Pixels>, ground: Color, window: &mut Win
     let round = |v: f64| (v * scale).round() / scale;
     let (x, y) = (pose.x.value, pose.y.value);
     let place = place + at(px(round(x) as f32), px(round(y) as f32));
-    let area = seen_part(place, window);
+    let area = seen_part(place, beyond, window);
     if area.is_empty() {
         return draw(window);
     }
@@ -752,15 +816,28 @@ fn carry(pose: &mut Pose, place: Bounds<Pixels>, ground: Color, window: &mut Win
 }
 
 impl Gone {
+    fn lasts(&self, comes: f64) -> f64 {
+        match self.dust {
+            Some(_) => Dust::LASTS,
+            None if self.crosses => comes,
+            None => GOES,
+        }
+    }
+
     fn paint(&self, corner: gpui::Point<Pixels>, window: &mut Window) {
         let part = self.part.clamp(0.0, 1.0);
-        let part = ease(part);
         let layer = shown(&self.picture, self.place.size);
-        if let Some(shape) = &self.shape {
-            layer.set_mask(Some(shown(shape, self.place.size)));
+        if let Some(seed) = self.dust {
+            let picture = self.picture.clone();
+            layer.set_contents(Contents::Dust(Dust { picture, age: part * Dust::LASTS, seed }));
+        } else {
+            let part = ease(part);
+            if let Some(shape) = &self.shape {
+                layer.set_mask(Some(shown(shape, self.place.size)));
+            }
+            layer.set_opacity(1.0 - part);
+            layer.set_transform(Affine::translation(-self.way.x * part, -self.way.y * part));
         }
-        layer.set_opacity(1.0 - part);
-        layer.set_transform(Affine::translation(-self.way.x * part, -self.way.y * part));
         paint(&layer, corner + self.place.origin, window.content_mask().bounds, window);
     }
 }
@@ -783,6 +860,7 @@ mod tests {
         hugs: Option<f64>,
         turn: Option<u64>,
         held: Option<(&'static str, f32)>,
+        dissolves: Option<&'static str>,
         places: Places,
     }
 
@@ -791,17 +869,21 @@ mod tests {
             let mark = |name: &'static str| {
                 let places = self.places.clone();
                 canvas(
-                    move |bounds, _, _| places.borrow_mut().push((name, [bounds.left().into(), bounds.top().into()])),
+                    move |bounds, window, _| {
+                        let edge = window.content_mask().bounds.bottom();
+                        let place = [bounds.left().into(), bounds.top().into()];
+                        places.borrow_mut().extend([(name, place), ("edge", [0.0, edge.into()])]);
+                    },
                     |_, (), _, _| {},
                 )
                 .size_full()
             };
             self.places.borrow_mut().clear();
-            let items = self
-                .items
-                .iter()
-                .map(|&(name, width, height)| (name, div().flex_none().w(px(width)).h(px(height)).child(mark(name))));
-            let own = flow("flow").holds(self.held.map(|(key, top)| (key, px(top)))).items(items);
+            let items = self.items.iter().map(|&(name, width, height)| {
+                (name, div().flex_none().w(px(width)).h(px(height)).bg(gpui::red()).child(mark(name)))
+            });
+            let held = self.held.map(|(key, top)| (key, px(top)));
+            let own = flow("flow").holds(held).dissolves(self.dissolves).items(items);
             let own = match self.turn {
                 Some(turn) => own.turns_with(turn),
                 None => own,
@@ -823,7 +905,8 @@ mod tests {
 
     fn bench(cx: &mut TestAppContext, items: &[(&'static str, f32, f32)], hugs: Option<f64>) -> Bench {
         let places = Places::default();
-        let page = Page { items: items.to_vec(), hugs, turn: None, held: None, places: places.clone() };
+        let items = items.to_vec();
+        let page = Page { items, hugs, turn: None, held: None, dissolves: None, places: places.clone() };
         let (page, cx) = cx.add_window_view(|_, _| page);
         cx.simulate_scale_factor_change(1.0);
         cx.run_until_parked();
@@ -882,6 +965,38 @@ mod tests {
         assert!(film.windows(2).all(|pair| pair[0][1] - pair[1][1] < 12.0), "it never jumps");
         assert!((0.1..0.35).contains(&(film.iter().position(|place| place[1] < 1.0).unwrap() as f64 / 240.0)));
         assert_eq!([bench.at("b"), bench.at("below")], [[0.0, 0.0], [0.0, 40.0]]);
+    }
+
+    #[gpui::test]
+    fn the_others_wait_until_the_dust_is_thin(cx: &mut TestAppContext) {
+        let mut bench = bench(cx, &[("a", 50.0, 100.0), ("b", 50.0, 40.0)], None);
+        bench.page.update(&mut bench.cx, |page, _| page.dissolves = Some("a"));
+        bench.show(&[("b", 50.0, 40.0)]);
+        let film = bench.film("b");
+        let begins = film.iter().position(|place| place[1] < 100.0).unwrap() as f64 / 240.0;
+        assert!((Dust::THINS..Dust::THINS + 0.03).contains(&begins), "{begins}");
+        assert_eq!([film[239], bench.at("below")], [[0.0, 0.0], [0.0, 40.0]]);
+        let is_drawn = |bench: &mut Bench, time: f64| {
+            bench.cx.executor().advance_clock(Duration::from_secs_f64(time));
+            bench.places.borrow_mut().clear();
+            bench.cx.run_until_parked_with_frame();
+            !bench.places.borrow().is_empty()
+        };
+        // No step is longer than this.
+        let steps = (0..60).take_while(|_| is_drawn(&mut bench, 0.05)).count() as f64;
+        assert!((1.0 + 0.05 * steps - Dust::LASTS).abs() < 0.1, "the dust flies for {steps} steps more");
+    }
+
+    #[gpui::test]
+    fn only_a_height_that_changes_hides_what_is_below(cx: &mut TestAppContext) {
+        let mut bench = bench(cx, &[("a", 50.0, 40.0)], Some(1.0));
+        let whole = bench.at("edge");
+        bench.show(&[("b", 90.0, 40.0)]);
+        assert_eq!(bench.at("edge"), whole, "the shadows of a row are seen as it gets wider");
+        bench.show(&[("c", 90.0, 90.0)]);
+        assert_eq!(bench.at("edge"), [0.0, 40.0], "what comes is hidden until there is room");
+        bench.film("c");
+        assert_eq!(bench.at("edge"), whole);
     }
 
     #[gpui::test]

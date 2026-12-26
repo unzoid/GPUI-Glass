@@ -12,8 +12,8 @@ use crate::glass::{
     GlassUniforms, ShapeSpace, SourceSpace, chain_layout, pack, pack_foreground, place_element, place_lit_element,
 };
 use crate::layer::{
-    BackdropLayer, Capture, CompositingMode, Contents, CornerCurve, Glyph, Highlight, ImageData, Layer, LayerRole,
-    PortalLayer, SdfEffect, SdfLayer, ShadowPlacement,
+    BackdropLayer, Capture, CompositingMode, Contents, CornerCurve, Dust, Glyph, Highlight, ImageData, Layer,
+    LayerRole, PortalLayer, SdfEffect, SdfLayer, ShadowPlacement,
 };
 use std::rc::Rc;
 use uiui_shaders::{self as shaders, Program};
@@ -134,6 +134,7 @@ unsafe impl Words for DownsampleInput {}
 unsafe impl Words for MirrorInput {}
 unsafe impl Words for DisplacementInput {}
 unsafe impl Words for ColorMatrixInput {}
+unsafe impl Words for DustInput {}
 unsafe impl<const N: usize> Words for [f32; N] {}
 unsafe impl<const N: usize> Words for [u32; N] {}
 
@@ -260,6 +261,22 @@ struct ColorMatrixInput {
     operation: u32,
 }
 
+/// `Dust.wgsl`'s own.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct DustInput {
+    origin: [f32; 2],
+    size: [f32; 2],
+    scale: f32,
+    grain: f32,
+    columns: u32,
+    seed: u32,
+    age: f32,
+    opacity: f32,
+    first_clip: u32,
+    clip_count: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Format {
     /// What the window itself holds.
@@ -384,6 +401,17 @@ pub(crate) enum Command {
         area: Area,
     },
     Quad(Quad),
+    Dust {
+        target: SurfaceId,
+        picture: Rc<Capture>,
+        /// The slot of the [`DustInput`].
+        place: u32,
+        /// How many grains there are.
+        count: u32,
+        blend: Blend,
+        /// The pixels they can be at.
+        area: Area,
+    },
     /// Fills every level of `output`: the first from `source`, the others from the one before.
     Chain {
         source: SurfaceId,
@@ -976,6 +1004,7 @@ impl FrameBuilder<'_> {
                     place,
                 );
             }
+            Contents::Dust(dust) => self.dust(dust, matrix.bounding_box(bounds).center(), place, blend),
             Contents::Gradient { colors, start, end } => {
                 let at = |part: Point| {
                     point(bounds.origin.x + part.x * bounds.size.width, bounds.origin.y + part.y * bounds.size.height)
@@ -998,6 +1027,46 @@ impl FrameBuilder<'_> {
                 }
             }
         }
+    }
+
+    /// What is left of a picture whose middle was at `middle`.
+    fn dust(&mut self, dust: &Dust, middle: Point, place: Place, blend: Blend) {
+        /// The most points a second that a grain goes aside, and that it rises.
+        const AWAY: f64 = 50.0;
+        const RISES: f64 = 50.0;
+        let [width, height] = dust.picture.size.get();
+        let (size, scale) = ([width, height].map(f64::from), self.display_scale);
+        let origin = [middle.x - size[0] / 2.0, middle.y - size[1] / 2.0].map(f64::round);
+        let away = AWAY * dust.age * scale + 1.0;
+        let area = Area::around(Rect::from_edges(
+            origin[0] - away,
+            origin[1] - away - RISES * dust.age * scale,
+            origin[0] + size[0] + away,
+            origin[1] + size[1] + away,
+        ));
+        let area = area.intersection(place.cull);
+        if area.is_empty() || width == 0 || height == 0 || dust.age >= Dust::LASTS {
+            return;
+        }
+        self.touch(area);
+        // A single pixel would be gone as soon as it gets smaller.
+        let grain = scale.round().max(2.0) as u32;
+        let columns = width.div_ceil(grain);
+        let place = self.frame.slot(DustInput {
+            origin: origin.map(|v| v as f32),
+            size: size.map(|v| v as f32),
+            scale: scale as f32,
+            grain: grain as f32,
+            columns,
+            seed: dust.seed,
+            age: dust.age.max(0.0) as f32,
+            opacity: place.opacity as f32,
+            first_clip: place.clips.first,
+            clip_count: place.clips.count,
+        });
+        let target = self.target();
+        let count = columns * height.div_ceil(grain);
+        self.frame.commands.push(Command::Dust { target, picture: dust.picture.clone(), place, count, blend, area });
     }
 
     fn glyph(&mut self, glyph: &Glyph, matrix: Affine, color: [f32; 4], fineness: u8, place: Place, blend: Blend) {

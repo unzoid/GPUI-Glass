@@ -742,6 +742,26 @@ impl Backend {
                 }
             }
             Command::Quad(quad) => self.quad(pass, frame, quad)?,
+            Command::Dust { target, picture, place, count, blend, .. } => {
+                self.bind_target(pass, frame, *target)?;
+                self.bind_blend(pass, *blend)?;
+                let view = self.captured(picture, picture.size.get())?.picture_view.clone();
+                let slot = Some(self.tables[frame].slot_views[*place as usize].clone());
+                let (vertex, pixel) =
+                    self.shaders.vertex_and_pixel(&self.device, &shaders::DUST_VS, &shaders::DUST_PS)?;
+                // SAFETY: plain state changes with objects that outlive them. The grains need no buffer.
+                unsafe {
+                    self.context.IASetInputLayout(None);
+                    self.context.VSSetShader(vertex, None);
+                    self.context.PSSetShader(pixel, None);
+                    self.context.VSSetShaderResources(3, Some(std::slice::from_ref(&slot)));
+                    self.context.PSSetShaderResources(0, Some(&[Some(view)]));
+                    self.context.PSSetShaderResources(3, Some(&[slot]));
+                    self.context.DrawInstanced(4, *count, 0, 0);
+                }
+                pass.shape_layout_bound = Some(false);
+                (pass.vs, pass.ps) = (None, None);
+            }
             Command::Chain { .. } => anyhow::bail!("chains are filled together"),
         }
         Ok(())

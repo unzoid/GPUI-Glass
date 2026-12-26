@@ -167,9 +167,9 @@ fn take<R>(
     capture.size.set([area.width(), area.height()]);
     let pass = |take| Rc::new(CapturePass { capture: capture.clone(), area, take });
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        window.paint_render_pass(bounds, pass(begin));
+        window.paint_unclipped_render_pass(bounds, pass(begin));
         let result = paint(window);
-        window.paint_render_pass(bounds, pass(Take::End));
+        window.paint_unclipped_render_pass(bounds, pass(Take::End));
         result
     })
 }

@@ -77,6 +77,23 @@ pub struct Capture {
     pub(crate) size: Cell<[u32; 2]>,
 }
 
+/// A picture that falls to dust, as a message does that is deleted in Telegram.
+#[derive(Clone, Debug)]
+pub struct Dust {
+    pub picture: Rc<Capture>,
+    /// How long ago it was whole, in seconds.
+    pub age: f64,
+    /// Two with different numbers don't fall apart in the same way.
+    pub seed: u32,
+}
+
+impl Dust {
+    /// From here on one sees what is behind it.
+    pub const THINS: f64 = 0.4;
+    /// Nothing is left of it after so many seconds.
+    pub const LASTS: f64 = 2.33;
+}
+
 /// One glyph, placed by its baseline origin in the layer's points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glyph {
@@ -95,6 +112,8 @@ pub enum Contents {
     Image { data: Rc<ImageData>, tint: Option<Color> },
     /// Stretched over the bounds.
     Capture(Rc<Capture>),
+    /// Not stretched. The picture was in the middle of the bounds, and its dust flies beyond them.
+    Dust(Dust),
     Text {
         glyphs: Rc<[Glyph]>,
         color: Color,

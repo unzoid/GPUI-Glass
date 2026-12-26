@@ -255,6 +255,8 @@ pub struct Drawing {
     path: &'static str,
     /// The part of the plane the path is drawn in, as an SVG `viewBox`.
     area: [i32; 4],
+    /// How thick its lines are in tenths of a unit. Without any it is filled.
+    line: Option<u32>,
 }
 
 /// How many lengths an arc can have.
@@ -316,7 +318,12 @@ thread_local! {
 impl Drawing {
     /// Shapes inside of others are holes.
     pub const fn new(path: &'static str, area: [i32; 4]) -> Self {
-        Self { path, area }
+        Self { path, area, line: None }
+    }
+
+    /// Lines with round ends, so many tenths of a unit thick.
+    pub const fn lines(path: &'static str, area: [i32; 4], tenths: u32) -> Self {
+        Self { path, area, line: Some(tenths) }
     }
 
     fn image(self, height: u32) -> Option<Rc<ImageData>> {
@@ -326,13 +333,21 @@ impl Drawing {
             return Some(image);
         }
         let [x, y, wide, high] = self.area;
-        let mut svg = String::with_capacity(self.path.len() + 160);
+        let mut svg = String::with_capacity(self.path.len() + 240);
         let _ = write!(
             svg,
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{wide}\" height=\"{high}\" viewBox=\"{x} {y} {wide} {high}\">\
-             <path d=\"{}\" fill-rule=\"evenodd\"/></svg>",
+             <path d=\"{}\" ",
             self.path
         );
+        let _ = match self.line {
+            None => write!(svg, "fill-rule=\"evenodd\"/></svg>"),
+            Some(tenths) => write!(
+                svg,
+                "fill=\"none\" stroke=\"#000\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+                f64::from(tenths) / 10.0
+            ),
+        };
         let tree = usvg::Tree::from_str(&svg, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
         let scale = height as f32 / high as f32;
         let mut pixmap = tiny_skia::Pixmap::new((wide as f32 * scale).ceil() as u32, height)?;
@@ -409,6 +424,17 @@ mod tests {
         assert_eq!(around(0.3), [true, true, false, false]);
         assert_eq!(around(0.6), [true, true, true, false]);
         assert_eq!(around(1.0), [true; 4]);
+    }
+
+    #[test]
+    fn a_drawing_is_filled_or_only_its_lines() {
+        const SQUARE: &str = "M4 4h12v12H4z";
+        let area = [0, 0, 20, 20];
+        let inks = [Drawing::new(SQUARE, area), Drawing::lines(SQUARE, area, 20)].map(|drawing| {
+            let image = drawing.image(20).unwrap();
+            [[10, 10], [4, 10], [1, 10]].map(|[x, y]| image.pixels[4 * (y * 20 + x) + 3] > 128)
+        });
+        assert_eq!(inks, [[true, true, false], [false, true, false]]);
     }
 
     #[test]

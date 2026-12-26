@@ -44,7 +44,7 @@ impl Command {
     fn kind(&self) -> Kind {
         match self {
             Self::Copy { .. } => Kind::Copy,
-            Self::Clear(_) | Self::Below { .. } | Self::Shapes { .. } | Self::Quad(_) => Kind::Draw,
+            Self::Clear(_) | Self::Below { .. } | Self::Shapes { .. } | Self::Quad(_) | Self::Dust { .. } => Kind::Draw,
             Self::Chain { .. } => Kind::Blur,
         }
     }
@@ -52,7 +52,7 @@ impl Command {
     fn writes(&self) -> SurfaceId {
         match self {
             Self::Clear(surface) | Self::Copy { to: surface, .. } | Self::Below { to: surface, .. } => *surface,
-            Self::Shapes { target, .. } => *target,
+            Self::Shapes { target, .. } | Self::Dust { target, .. } => *target,
             Self::Quad(quad) => quad.target,
             Self::Chain { output, .. } => *output,
         }
@@ -62,7 +62,7 @@ impl Command {
         match self {
             Self::Quad(quad) => quad.textures.iter().for_each(|(_, surface)| each(*surface)),
             Self::Chain { source, .. } => each(*source),
-            Self::Clear(_) | Self::Copy { .. } | Self::Below { .. } | Self::Shapes { .. } => {}
+            Self::Clear(_) | Self::Copy { .. } | Self::Below { .. } | Self::Shapes { .. } | Self::Dust { .. } => {}
         }
     }
 
@@ -86,7 +86,7 @@ impl Command {
     /// The part of the window a command draws on.
     pub fn drawn(&self) -> Option<Area> {
         match self {
-            Self::Shapes { target: WINDOW, area, .. } => Some(*area),
+            Self::Shapes { target: WINDOW, area, .. } | Self::Dust { target: WINDOW, area, .. } => Some(*area),
             Self::Quad(quad) if quad.target == WINDOW => Some(quad.area),
             _ => None,
         }
