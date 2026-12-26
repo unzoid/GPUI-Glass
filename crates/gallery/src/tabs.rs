@@ -74,7 +74,7 @@ fn picture(path: &Path) -> anyhow::Result<Layer> {
     let layer = Layer::new();
     layer.set_bounds(rect(0.0, 0.0, width.into(), height.into()));
     layer.set_anchor_point(point(0.0, 0.0));
-    layer.set_contents(Contents::Image { data: Rc::new(ImageData { width, height, pixels }), tint: None });
+    layer.set_contents(Contents::Image { data: Rc::new(ImageData::new(width, height, pixels)), tint: None });
     Ok(layer)
 }
 

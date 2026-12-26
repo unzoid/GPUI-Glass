@@ -127,10 +127,7 @@ fn rtl_drag_and_release_projection(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn endpoint_images_reserve_space_and_swap_in_rtl(cx: &mut gpui::TestAppContext) {
     let mut b = bench(cx, SIZE, |cx| Slider::new(0.5, cx));
-    let image = Artwork::new(
-        std::rc::Rc::new(uiui_render::layer::ImageData { width: 20, height: 24, pixels: vec![255; 20 * 24 * 4] }),
-        2.0,
-    );
+    let image = Artwork::new(std::rc::Rc::new(uiui_render::layer::ImageData::new(20, 24, vec![255; 20 * 24 * 4])), 2.0);
     b.update(|s, cx| {
         s.set_value_images(Some(image.clone()), None, cx);
         s.set_thumb_image(Some(image), cx);

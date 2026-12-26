@@ -12,3 +12,5 @@ pub use wgpu_context::*;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 pub use wgpu_renderer::WgpuHeadlessRenderer;
 pub use wgpu_renderer::{GpuContext, WgpuRenderPassContext, WgpuRenderer, WgpuSurfaceConfig};
+#[cfg(not(target_family = "wasm"))]
+pub use wgpu_renderer::{run_idle_reclaim_hook, set_idle_reclaim_hook};
