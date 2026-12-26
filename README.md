@@ -212,7 +212,7 @@ The host presents five things.
 
 | Method | What it takes |
 | --- | --- |
-| `present_menu` | A `Menu` of sections, with checked, destructive and disabled items, submenus and rows of icons |
+| `present_menu` | A `Menu` of sections, with checked, destructive and disabled items, submenus, rows of icons and notes to read |
 | `present_popover` | A `Popover` around any GPUI view |
 | `present_dialog` | A `Dialog` with a title, a message and its actions. With a `width` it is laid out like a page |
 | `present_sheet` | A `Sheet` around any GPUI view, with detents or a size of its own. `Sheet::zoom` lets it grow out of a card and go back into it |
@@ -224,7 +224,7 @@ What changes in a page of your own moves with these.
 
 | Function | What it does |
 | --- | --- |
-| `flow::flow(id)` | Lays out its items like a `div`. New ones fade in, gone ones fade out, the others glide to their place and the size follows. `way` lets them slide, and `turns_with` is for lists that scroll |
+| `flow::flow(id)` | Lays out its items like a `div`. New ones fade in, gone ones fade out, the others glide to their place and the size follows. `way` lets them slide, `dissolves` turns one the user took away into dust, and `turns_with` is for lists that scroll |
 | `letters::morph(id, text)` | One line of text. Letters both lines have stay, the others fade, and digits roll |
 | `mark::Mark` | What lies behind the chosen one of several, and glides to the next |
 
@@ -250,7 +250,7 @@ Shapes with round corners that cover a large part of the window are drawn in two
 
 `vendor/gpui` is changed for how often a window draws and for drawing glass together. Its frame clock waits for the display instead of the compositor, and a render pass can take the passes that follow it along. An image that turns by itself can speed up and slow down, turns about its own middle, and may go on with reduced motion. A hover style shows at once on elements without an id as well, where it was not seen until something else drew the window. Colors and opacity fade when the mouse comes and goes, on elements with an id. `.fades()` lets them follow every other change too.
 
-The picture of a window also lies above its child windows now, so that a film can play in one below the controls. Glass reads that film too when a program hands its picture over with `uiui::set_below`.
+The picture of a window also lies above its child windows now, so that a film can play in one below the controls. Glass reads that film too when a program hands its picture over with `uiui::set_below`. Glass over a film or photo has a brighter and more colorful edge, as on macOS.
 
 `gpui::set_right_to_left(true)` mirrors the layout of every window for languages such as Arabic. `.physical()` keeps the left and right of one element, `gpui::left_to_right` keeps those of a whole part. Lines of Arabic and Hebrew wrap from their right end. Upstream they wrap from the left, which puts the end of a sentence first. Korean wraps between words, and so does Thai, as far as a small model finds them.
 
